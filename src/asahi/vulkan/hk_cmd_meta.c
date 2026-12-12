@@ -9673,21 +9673,24 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       if (size)
          hk_meta_reserve_compute_attachment(cmd, address, size);
 
-      /* A partial texel at either end would otherwise force scalar stores
-       * across the entire buffer. Keep the two store paths on separate
-       * cache lines when splitting, and leave aligned fills in one dispatch.
+      /* Keep the PBE and generic stores on separate cache lines. Leave
+       * complete texels in one dispatch. For 4-byte stores, count the
+       * full request towards the threshold. The 8-byte fallback is faster
+       * near the crossover, so require a full threshold of aligned data.
        */
       VkDeviceSize head = 0, bulk = size;
-      if (size >= HK_G17P_FILL_PBE_MIN_SIZE && ((address | size) & 15) &&
+      VkDeviceSize minimum = HK_G17P_FILL_PBE_MIN_SIZE;
+      if (size >= minimum && ((address | size) & 15) &&
           !(address & 3) && address && size <= UINT64_MAX - address) {
          head = align64(address, AIL_CACHELINE) - address;
          bulk = (size - head) & ~(VkDeviceSize)(AIL_CACHELINE - 1);
+         if ((address | size) & 4)
+            minimum = AIL_CACHELINE;
       }
 
       struct hk_native_pbe_descriptor pbe;
       if (hk_g17p_buffer_pbe_supported(dev, buffer, address + head,
-                                       dstOffset + head, bulk,
-                                       HK_G17P_FILL_PBE_MIN_SIZE, &pbe)) {
+                                       dstOffset + head, bulk, minimum, &pbe)) {
          if (head)
             vk_meta_fill_buffer_addr(&cmd->vk, &dev->meta, address, head, data);
          hk_g17p_fill_buffer_pbe(cmd, dstBuffer, dstOffset + head, bulk, data,
