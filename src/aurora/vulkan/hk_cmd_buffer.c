@@ -1385,6 +1385,87 @@ hk_lazy_twin_site_needs_long_texel(const struct hk_lazy_twin_site *site,
       prev_patched_long_texel);
 }
 
+/* Write staged patches to their records, and merge what the new programs need
+ * into the streams that launch them. */
+static void
+hk_cmd_buffer_write_lazy_twin_patches(
+   struct hk_cmd_buffer *cmd, const struct hk_lazy_twin_patch_alloc *alloc,
+   const struct hk_lazy_twin_staged_patch *staged, unsigned count)
+{
+   struct hk_device *dev = alloc->dev;
+
+   if (alloc->bo && alloc->cached && alloc->offset)
+      util_flush_range_no_fence(alloc->map, alloc->offset);
+   if (!count)
+      return;
+
+   u_rwlock_wrlock(&dev->host_alias.patch_lock);
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_lazy_twin_staged_patch *p = &staged[i];
+      hk_atomic_store_patch_span((uint8_t *)p->dst + p->offset, p->bytes,
+                                 p->size, alloc->cached);
+      if (p->extra_size) {
+         hk_atomic_store_patch_span((uint8_t *)p->dst + p->extra_offset,
+                                    p->extra_bytes, p->extra_size,
+                                    alloc->cached);
+      }
+      if (p->cs) {
+         if (!agx_chip_agx3_path(dev->dev.chip)) {
+            p->cs->uses_sampler_heap |= p->uses_sampler_heap;
+            if (p->has_scratch || p->has_preamble_scratch) {
+               const unsigned pre = p->has_preamble_scratch ? 1u : 0u;
+               switch (p->hw_stage) {
+               case MESA_SHADER_FRAGMENT:
+                  p->cs->scratch.fs.main = true;
+                  p->cs->scratch.fs.preamble =
+                     MAX2(p->cs->scratch.fs.preamble, pre);
+                  break;
+               case MESA_SHADER_VERTEX:
+                  p->cs->scratch.vs.main = true;
+                  p->cs->scratch.vs.preamble =
+                     MAX2(p->cs->scratch.vs.preamble, pre);
+                  break;
+               default:
+                  p->cs->scratch.cs.main = true;
+                  p->cs->scratch.cs.preamble =
+                     MAX2(p->cs->scratch.cs.preamble, pre);
+                  break;
+               }
+            }
+         }
+         if (p->has_m5_compute_res) {
+            hk_m5_compute_resources(p->cs, p->m5_scratch_B, 0, p->m5_shared_B,
+                                    p->m5_threads);
+         }
+         if (p->m5_vertex_tps)
+            p->cs->m5_vertex_tps = true;
+         if (p->has_m5_render_res) {
+            hk_m5_note_render_stage_resource(
+               dev, p->cs, p->hw_stage == MESA_SHADER_FRAGMENT,
+               p->m5_render_primary_B, p->m5_render_secondary_B);
+         }
+         if (p->has_m5_mesh_program)
+            hk_m5_note_render_program(dev, p->cs, &p->m5_mesh_program);
+         if (p->has_g18_compute_res) {
+            hk_g18_merge_compute_resources(&p->cs->g18_compute_resources,
+                                           &p->g18_compute_res);
+         }
+         if (p->has_g18_render_res) {
+            hk_g18_note_render_stage_resources(
+               &p->cs->g18_render_resources,
+               p->hw_stage == MESA_SHADER_FRAGMENT, p->g18_render_nr_gprs,
+               p->g18_render_scratch_B, p->g18_render_staging_halfs);
+         }
+      }
+   }
+   __sync_synchronize();
+   if (alloc->cached || util_has_cache_ops())
+      util_post_flush_fence();
+   if (p_atomic_read(&cmd->pack_gen))
+      p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
+   u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+}
+
 VkResult
 hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
 {
@@ -1590,78 +1671,9 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
       staged_count++;
    }
 
-   if (res == VK_SUCCESS && alloc.bo && alloc.cached && alloc.offset)
-      util_flush_inval_range_no_fence(alloc.map, alloc.offset);
-
-   if (res == VK_SUCCESS && staged_count) {
-      u_rwlock_wrlock(&dev->host_alias.patch_lock);
-      for (unsigned i = 0; i < staged_count; ++i) {
-         const struct hk_lazy_twin_staged_patch *p = &staged[i];
-         hk_atomic_store_patch_span((uint8_t *)p->dst + p->offset, p->bytes,
-                                    p->size, alloc.cached);
-         if (p->extra_size) {
-            hk_atomic_store_patch_span((uint8_t *)p->dst + p->extra_offset,
-                                       p->extra_bytes, p->extra_size,
-                                       alloc.cached);
-         }
-         if (p->cs) {
-            if (!agx_chip_agx3_path(dev->dev.chip)) {
-               p->cs->uses_sampler_heap |= p->uses_sampler_heap;
-               if (p->has_scratch || p->has_preamble_scratch) {
-                  const unsigned pre = p->has_preamble_scratch ? 1u : 0u;
-                  switch (p->hw_stage) {
-                  case MESA_SHADER_FRAGMENT:
-                     p->cs->scratch.fs.main = true;
-                     p->cs->scratch.fs.preamble =
-                        MAX2(p->cs->scratch.fs.preamble, pre);
-                     break;
-                  case MESA_SHADER_VERTEX:
-                     p->cs->scratch.vs.main = true;
-                     p->cs->scratch.vs.preamble =
-                        MAX2(p->cs->scratch.vs.preamble, pre);
-                     break;
-                  default:
-                     p->cs->scratch.cs.main = true;
-                     p->cs->scratch.cs.preamble =
-                        MAX2(p->cs->scratch.cs.preamble, pre);
-                     break;
-                  }
-               }
-            }
-            if (p->has_m5_compute_res) {
-               hk_m5_compute_resources(p->cs, p->m5_scratch_B, 0,
-                                       p->m5_shared_B, p->m5_threads);
-            }
-            if (p->m5_vertex_tps)
-               p->cs->m5_vertex_tps = true;
-            if (p->has_m5_render_res) {
-               hk_m5_note_render_stage_resource(
-                  dev, p->cs, p->hw_stage == MESA_SHADER_FRAGMENT,
-                  p->m5_render_primary_B, p->m5_render_secondary_B);
-            }
-            if (p->has_m5_mesh_program)
-               hk_m5_note_render_program(dev, p->cs, &p->m5_mesh_program);
-            if (p->has_g18_compute_res) {
-               hk_g18_merge_compute_resources(&p->cs->g18_compute_resources,
-                                              &p->g18_compute_res);
-            }
-            if (p->has_g18_render_res) {
-               hk_g18_note_render_stage_resources(
-                  &p->cs->g18_render_resources,
-                  p->hw_stage == MESA_SHADER_FRAGMENT, p->g18_render_nr_gprs,
-                  p->g18_render_scratch_B, p->g18_render_staging_halfs);
-            }
-         }
-      }
-      __sync_synchronize();
-      if (alloc.cached || util_has_cache_ops())
-         util_post_flush_fence();
-      if (p_atomic_read(&cmd->pack_gen))
-         p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
-      u_rwlock_wrunlock(&dev->host_alias.patch_lock);
-   }
-
    if (res == VK_SUCCESS) {
+      hk_cmd_buffer_write_lazy_twin_patches(cmd, &alloc, staged, staged_count);
+
       for (unsigned i = 0; i < staged_border_count; ++i) {
          __atomic_store_n(&staged_border_sites[i]->patched_border, true,
                           __ATOMIC_RELEASE);
