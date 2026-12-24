@@ -1145,8 +1145,9 @@ test_merge_checks_bytes_in_words(void)
          CHECK(c.load_global == 1);
 
          /* Nothing but the bound may be left to compute where the low bits of
-          * the offset are known. */
-         unsigned selects = 0, subs = 0;
+          * the offset are known. The words stay whole until their bytes are
+          * needed: putting the bytes together again must cost nothing. */
+         unsigned selects = 0, subs = 0, unpacks = 0, narrowed = 0;
          nir_foreach_block(block, b.impl) {
             nir_foreach_instr(instr, block) {
                if (instr->type != nir_instr_type_alu)
@@ -1154,9 +1155,12 @@ test_merge_checks_bytes_in_words(void)
                const nir_op op = nir_instr_as_alu(instr)->op;
                selects += op == nir_op_bcsel || op == nir_op_bounds_lt_agx;
                subs += op == nir_op_isub;
+               unpacks += op == nir_op_unpack_32_4x8;
+               narrowed += op == nir_op_u2u8;
             }
          }
          CHECK(selects == count / 2);
+         CHECK(unpacks == count / 4 && narrowed == 0);
          CHECK(subs == (form == UNKNOWN || form == EVEN ? 1 : 0));
 
          for (unsigned i = 0; i < ARRAY_SIZE(inputs); i++) {

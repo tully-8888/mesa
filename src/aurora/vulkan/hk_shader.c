@@ -4402,6 +4402,10 @@ g16_unpack_elements(nir_builder *b, nir_def *v, unsigned load_bits,
       if (load_bits == 32 && elem_bits == 16) {
          out[2 * c + 0] = nir_unpack_32_2x16_split_x(b, word);
          out[2 * c + 1] = nir_unpack_32_2x16_split_y(b, word);
+      } else if (load_bits == 32 && elem_bits == 8) {
+         nir_def *bytes = nir_unpack_32_4x8(b, word);
+         for (unsigned k = 0; k < 4; k++)
+            out[4 * c + k] = nir_channel(b, bytes, k);
       } else {
          for (unsigned k = 0; k < ratio; k++) {
             nir_def *shifted = k ? nir_ushr_imm(b, word, k * elem_bits) : word;
