@@ -24732,6 +24732,9 @@ after_schedule:
       agx_validate(ctx, "agx_hoist_loads");
    }
    if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
+       agx_opt_matrix_barrier(ctx))
+      agx_validate(ctx, "agx_opt_matrix_barrier");
+   if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
        agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble) {
       if (agx_order_sample_consumers(ctx))
          agx_validate(ctx, "agx_order_sample_consumers");
@@ -32891,7 +32894,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * schedule of such a loop unless it spills. */
    if (compiled && m5_main && m5_compute && agx_spill_ops(&out->stats) == 0 &&
        agx_effective_scratch_B(out) == 0 && out->stats.loop_cf_drains == 0 &&
-       agx_occupancy_for_register_count(out->nr_gprs).max_threads >= 576u &&
+       agx_occupancy_for_register_count(out->nr_gprs).max_threads >=
+          AGX3C_MATRIX_LOOP_MIN_THREADS &&
        agx_nir_has_matmad_loop(impl)) {
       ralloc_free(snap.ctx);
       return true;

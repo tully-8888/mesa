@@ -1869,6 +1869,10 @@ void agx_dce(agx_context *ctx, bool partial);
 void agx_pressure_schedule(agx_context *ctx);
 #define AGX_HOIST_WINDOW 64
 bool agx_hoist_loads(agx_context *ctx);
+/* Loops that multiply cooperative matrices on AGX3C run best when loads and
+ * multiplies overlap. That is worth registers, down to this many threads. */
+#define AGX3C_MATRIX_LOOP_MIN_THREADS 512u
+bool agx_opt_matrix_barrier(agx_context *ctx);
 bool agx_order_sample_consumers(agx_context *ctx);
 
 /* A refused compile does not report its hoist distance. Only a successful

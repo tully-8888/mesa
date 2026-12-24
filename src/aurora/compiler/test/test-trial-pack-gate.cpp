@@ -285,4 +285,9 @@ TEST(TrialPackGateDeathTest, MatrixLoopKeepsItsFirstSchedule)
                testing::ExitedWithCode(1), "");
    EXPECT_EXIT(_exit(count_packed(build_matmad_loop(3, 2), key)),
                testing::ExitedWithCode(1), "");
+   /* These take 200 half registers, for 512 threads */
+   EXPECT_EXIT(_exit(count_packed(build_matmad_loop(2, 4), key)),
+               testing::ExitedWithCode(1), "");
+   EXPECT_EXIT(_exit(count_packed(build_matmad_loop(4, 2), key)),
+               testing::ExitedWithCode(1), "");
 }
