@@ -1170,7 +1170,8 @@ agx_pack_normalized_agx3(agx_builder *b, const agx_index *channels,
 
 /* Pure 8-bit integer outputs have already been clamped and narrowed to 16-bit
  * NIR lanes. AGX3 tile traffic instead carries two adjacent bytes in each
- * 16-bit register, so explicitly reproduce that physical packing here. */
+ * 16-bit register, so explicitly reproduce that physical packing here. An odd
+ * channel is null if the one before it holds both bytes. */
 static unsigned
 agx_pack_integer_8_agx3(agx_builder *b, const agx_index *channels,
                         unsigned nr_channels, enum agx_format format,
@@ -1186,12 +1187,13 @@ agx_pack_integer_8_agx3(agx_builder *b, const agx_index *channels,
       return 0;
 
    for (unsigned i = 0; i < nr_channels; ++i)
-      if (channels[i].size != AGX_SIZE_16)
+      if (channels[i].size != AGX_SIZE_16 &&
+          !((i & 1) && agx_is_null(channels[i])))
          return 0;
 
    unsigned n = 0;
    for (unsigned i = 0; i < nr_channels; i += 2) {
-      if (i + 1 == nr_channels) {
+      if (i + 1 == nr_channels || agx_is_null(channels[i + 1])) {
          packed[n++] = channels[i];
          continue;
       }
@@ -1207,6 +1209,34 @@ agx_pack_integer_8_agx3(agx_builder *b, const agx_index *channels,
    }
 
    return n;
+}
+
+/* The 16-bit value that already holds two bytes, low one first: u2u8(x) and
+ * u2u8(x >> 8), which is how agx_nir_lower_float8_agx3c() writes a pair of FP8
+ * values. NULL if there is none. */
+static nir_def *
+agx_nir_byte_pair(nir_scalar lo, nir_scalar hi)
+{
+   nir_scalar bytes[2] = {nir_scalar_chase_movs(lo), nir_scalar_chase_movs(hi)};
+   for (unsigned i = 0; i < 2; ++i) {
+      if (!nir_scalar_is_alu(bytes[i]) ||
+          nir_scalar_alu_op(bytes[i]) != nir_op_u2u8)
+         return NULL;
+      bytes[i] = nir_scalar_chase_alu_src(bytes[i], 0);
+   }
+
+   if (!nir_scalar_is_alu(bytes[1]) ||
+       nir_scalar_alu_op(bytes[1]) != nir_op_ushr)
+      return NULL;
+
+   const nir_scalar pair = nir_scalar_chase_alu_src(bytes[1], 0);
+   const nir_scalar shift = nir_scalar_chase_alu_src(bytes[1], 1);
+   if (!nir_scalar_equal(pair, bytes[0]) || !nir_scalar_is_const(shift) ||
+       nir_scalar_as_uint(shift) != 8 || pair.def->num_components != 1 ||
+       pair.def->bit_size != 16)
+      return NULL;
+
+   return pair.def;
 }
 
 static agx_index agx_g17p_shift_boundary(agx_builder *b, unsigned shift);
@@ -2873,6 +2903,16 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
       const unsigned nr = nir_src_num_components(instr->src[0]);
       agx_index channels[4] = {agx_null()};
       for (unsigned i = 0; i < nr; ++i) {
+         if (!(i & 1) && i + 1 < nr) {
+            nir_def *pair =
+               agx_nir_byte_pair(nir_get_scalar(instr->src[0].ssa, i),
+                                 nir_get_scalar(instr->src[0].ssa, i + 1));
+            if (pair) {
+               channels[i++] = agx_def_index(pair);
+               continue;
+            }
+         }
+
          nir_scalar sc_val = nir_scalar_resolved(instr->src[0].ssa, i);
          if (nir_scalar_is_alu(sc_val) &&
              nir_scalar_alu_op(sc_val) == nir_op_u2u8) {
@@ -3525,8 +3565,16 @@ agx_emit_local_store(agx_builder *b, nir_intrinsic_instr *instr)
    if (packed_bytes) {
       const unsigned nr = nir_src_num_components(instr->src[0]);
       agx_index channels[4] = {agx_null()};
-      for (unsigned i = 0; i < nr; ++i)
-         channels[i] = agx_extract_nir_src(b, instr->src[0], i);
+      for (unsigned i = 0; i < nr; ++i) {
+         nir_def *pair = NULL;
+         if (!(i & 1) && i + 1 < nr)
+            pair = agx_nir_byte_pair(nir_get_scalar(instr->src[0].ssa, i),
+                                     nir_get_scalar(instr->src[0].ssa, i + 1));
+         if (pair)
+            channels[i++] = agx_def_index(pair);
+         else
+            channels[i] = agx_extract_nir_src(b, instr->src[0], i);
+      }
       agx_index packed[2] = {agx_null()};
       const unsigned nr_packed =
          agx_pack_integer_8_agx3(b, channels, nr, format, packed);
@@ -8466,6 +8514,14 @@ agx_native_half_imad(const struct agx_device_key *dev)
           dev->encoding == AGX_ISA_ENCODING_AGX3C;
 }
 
+/* AGX3C converts FP8 values in hardware. AGX3D encodes its instructions in
+ * another way and keeps the integer code. */
+static bool
+agx_native_float8(const struct agx_device_key *dev)
+{
+   return dev->encoding == AGX_ISA_ENCODING_AGX3C && !agx_is_agx3d(dev);
+}
+
 /* AGX3B and AGX3C (M5 / G18G) multiply register halves into a 32-bit product,
  * each half widened by its own sign (plain = sext, abs = zext), with no addend
  * or a 32-bit register addend: agx3_imad_encode() / agx3_imad_encode_g18g(),
@@ -11164,8 +11220,17 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
        * cooperative matrix lowering on AGX3C (M5 and G18G). */
       assert(b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
       agx_index ch[4] = {agx_null()};
-      for (unsigned i = 0; i < 4; ++i)
-         ch[i] = agx_extract_nir_src(b, instr->src[0].src, instr->src[0].swizzle[i]);
+      for (unsigned i = 0; i < 4; ++i) {
+         const uint8_t *swizzle = &instr->src[0].swizzle[i];
+         nir_def *pair = (i & 1) ? NULL
+                                 : agx_nir_byte_pair(
+                                      nir_get_scalar(src, swizzle[0]),
+                                      nir_get_scalar(src, swizzle[1]));
+         if (pair)
+            ch[i++] = agx_def_index(pair);
+         else
+            ch[i] = agx_extract_nir_src(b, instr->src[0].src, swizzle[0]);
+      }
       agx_index packed[2] = {agx_null()};
       ASSERTED unsigned n_packed =
          agx_pack_integer_8_agx3(b, ch, 4, AGX_FORMAT_I8, packed);
@@ -30468,6 +30533,8 @@ agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
               key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
       NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
    }
+   if (agx_native_float8(&key->dev))
+      NIR_PASS(_, nir, agx_nir_lower_float8_agx3c);
    NIR_PASS(_, nir, agx_nir_lower_float8);
    NIR_PASS(_, nir, agx_nir_lower_dot_4x8,
             agx_native_half_imad(&key->dev));
@@ -35482,6 +35549,8 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
           !nir->info.shared_element_index_agx)
          NIR_PASS(_, nir, agx_nir_lower_shared_element_index);
 
+      if (agx_native_float8(&key->dev))
+         NIR_PASS(_, nir, agx_nir_lower_float8_agx3c);
       NIR_PASS(_, nir, agx_nir_lower_float8);
       NIR_PASS(_, nir, agx_nir_lower_dot_4x8,
                agx_native_half_imad(&key->dev));
