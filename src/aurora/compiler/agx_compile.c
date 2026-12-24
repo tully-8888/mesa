@@ -2425,6 +2425,25 @@ nir_is_coherent(nir_intrinsic_instr *instr)
           (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC);
 }
 
+/* Whether a load returns its four bytes as one packed word. */
+static bool
+agx_load_returns_packed_4x8(const struct agx_device_key *dev,
+                            const nir_intrinsic_instr *ld)
+{
+   if ((dev->encoding != AGX_ISA_ENCODING_AGX3B &&
+        dev->encoding != AGX_ISA_ENCODING_AGX3C) ||
+       ld->def.num_components != 4 || ld->def.bit_size != 8)
+      return false;
+
+   if (ld->intrinsic == nir_intrinsic_load_agx) {
+      return agx_format_for_pipe(nir_intrinsic_format(ld)) == AGX_FORMAT_I8 &&
+             !(nir_intrinsic_base(ld) & (AGX_NIR_MEMORY_PACKED_COUNT_MASK |
+                                         AGX_NIR_MEMORY_UNPACK_W8_WORD));
+   }
+
+   return ld->intrinsic == nir_intrinsic_load_shared;
+}
+
 /* Shared predicate for agx_emit_load(), agx_emit_local_load(), and
  * agx_emit_alu() so both sites agree on when pack_32_4x8(load 8x4) consumes
  * the raw packed W8 payload directly across AGX3B, AGX3C (M5), and AGX3D
@@ -2434,20 +2453,9 @@ agx_pack_32_4x8_zero_copy_load(const struct agx_device_key *dev,
                                const nir_intrinsic_instr *ld,
                                const nir_alu_instr *pack)
 {
-   if ((dev->encoding != AGX_ISA_ENCODING_AGX3B &&
-        dev->encoding != AGX_ISA_ENCODING_AGX3C) ||
-       ld->def.num_components != 4 || ld->def.bit_size != 8 ||
+   if (!agx_load_returns_packed_4x8(dev, ld) ||
        !list_is_singular(&ld->def.uses))
       return false;
-
-   if (ld->intrinsic == nir_intrinsic_load_agx) {
-      if (agx_format_for_pipe(nir_intrinsic_format(ld)) != AGX_FORMAT_I8 ||
-          (nir_intrinsic_base(ld) & (AGX_NIR_MEMORY_PACKED_COUNT_MASK |
-                                     AGX_NIR_MEMORY_UNPACK_W8_WORD)))
-         return false;
-   } else if (ld->intrinsic != nir_intrinsic_load_shared) {
-      return false;
-   }
 
    if (pack->op != nir_op_pack_32_4x8 || pack->def.num_components != 1 ||
        pack->def.bit_size != 32 || pack->src[0].src.ssa != &ld->def)
@@ -2455,6 +2463,67 @@ agx_pack_32_4x8_zero_copy_load(const struct agx_device_key *dev,
 
    return pack->src[0].swizzle[0] == 0 && pack->src[0].swizzle[1] == 1 &&
           pack->src[0].swizzle[2] == 2 && pack->src[0].swizzle[3] == 3;
+}
+
+/* The vector whose components `i` and `i + 1` a 16-bit value consists of, if
+ * nothing else uses the value or what it is made of. */
+static nir_def *
+agx_match_packed_byte_pair(nir_scalar half, unsigned i)
+{
+   if (!nir_scalar_is_alu(half) || nir_scalar_alu_op(half) != nir_op_ior ||
+       !list_is_singular(&half.def->uses))
+      return NULL;
+
+   nir_def *bytes[2] = {NULL, NULL};
+   for (unsigned s = 0; s < 2; ++s) {
+      nir_scalar term = nir_scalar_chase_alu_src(half, s);
+      unsigned byte = 0;
+      if (nir_scalar_is_alu(term) && nir_scalar_alu_op(term) == nir_op_ishl) {
+         nir_scalar shift = nir_scalar_chase_alu_src(term, 1);
+         if (!nir_scalar_is_const(shift) || nir_scalar_as_uint(shift) != 8 ||
+             !list_is_singular(&term.def->uses))
+            return NULL;
+
+         term = nir_scalar_chase_alu_src(term, 0);
+         byte = 1;
+      }
+
+      if (!nir_scalar_is_alu(term) || nir_scalar_alu_op(term) != nir_op_u2u16 ||
+          !list_is_singular(&term.def->uses))
+         return NULL;
+
+      term = nir_scalar_chase_alu_src(term, 0);
+      if (term.comp == i + byte)
+         bytes[byte] = term.def;
+   }
+
+   return bytes[0] == bytes[1] ? bytes[0] : NULL;
+}
+
+/* nir_lower_pack() has split the packs of loaded bytes too. Put them together
+ * again where that is all the bytes are used for: a load of four bytes returns
+ * them packed, so such a pack is free (agx_pack_32_4x8_zero_copy_load). */
+static bool
+agx_opt_pack_loaded_bytes(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   const struct agx_device_key *dev = data;
+   if (alu->op != nir_op_pack_32_2x16_split || alu->def.num_components != 1)
+      return false;
+
+   nir_scalar pack = nir_get_scalar(&alu->def, 0);
+   nir_def *bytes =
+      agx_match_packed_byte_pair(nir_scalar_chase_alu_src(pack, 0), 0);
+   if (!bytes || list_length(&bytes->uses) != 4 ||
+       bytes !=
+          agx_match_packed_byte_pair(nir_scalar_chase_alu_src(pack, 1), 2) ||
+       nir_def_instr(bytes)->type != nir_instr_type_intrinsic ||
+       !agx_load_returns_packed_4x8(
+          dev, nir_instr_as_intrinsic(nir_def_instr(bytes))))
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_replace(&alu->def, nir_pack_32_4x8(b, bytes));
+   return true;
 }
 
 /* Match when every use of an AGX3 normalized/packed load (U8NORM, S8NORM,
@@ -11216,8 +11285,8 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
              nir_instr_as_intrinsic(nir_def_instr(src)), instr))
          return NULL;
 
-      /* pack_32_4x8 is emitted by agx_nir_opt_u8x4_hsum() and INT8
-       * cooperative matrix lowering on AGX3C (M5 and G18G). */
+      /* Where the pack is not free, it is emitted by agx_nir_opt_u8x4_hsum()
+       * on AGX3C (M5 and G18G). */
       assert(b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
       agx_index ch[4] = {agx_null()};
       for (unsigned i = 0; i < 4; ++i) {
@@ -36511,9 +36580,12 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
 
    if (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
-      bool u8_hsum = false;
-      NIR_PASS(u8_hsum, nir, agx_nir_opt_u8x4_hsum);
-      if (u8_hsum) {
+      bool packed_bytes = false;
+      NIR_PASS(packed_bytes, nir, agx_nir_opt_u8x4_hsum);
+      NIR_PASS(packed_bytes, nir, nir_shader_alu_pass,
+               agx_opt_pack_loaded_bytes, nir_metadata_control_flow,
+               (void *)&key->dev);
+      if (packed_bytes) {
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
       }

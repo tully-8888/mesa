@@ -459,6 +459,92 @@ TEST(U8x4Hsum, Pack324x8SharedZeroCopy)
    ralloc_free(b.shader);
 }
 
+/* A load of four bytes returns them packed, so packing them takes nothing that
+ * a load of the word would not take. In another order, or where the bytes or
+ * parts of the pack are used otherwise too, the bytes have to be unpacked, and
+ * AGX3B has no instruction to pack them again. */
+TEST(U8x4Hsum, PackOfLoadedBytesIsFree)
+{
+   enum {
+      WORD,
+      BYTES,
+      REVERSED,
+      SWAPPED,
+      USE_BYTE,
+      USE_SHORT,
+      USE_SHIFTED,
+      USE_HALF,
+      NUM_MODES
+   };
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (bool shared : {false, true}) {
+         auto compile = [&](int mode) -> unsigned {
+            nir_builder b = make_compute_shader("pack_of_loaded_bytes");
+            b.shader->info.shared_size = shared ? 64 : 0;
+            nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+            nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+            nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 8);
+            nir_def *soff = nir_ishl_imm(&b, nir_u2u16(&b, idx), 2);
+
+            nir_def *word;
+            if (mode == WORD) {
+               word = shared ? nir_load_shared(&b, 1, 32, soff, .align_mul = 4)
+                             : nir_load_agx(&b, 1, 32, base, idx,
+                                            .format = PIPE_FORMAT_R32_UINT);
+            } else {
+               nir_def *v =
+                  shared
+                     ? nir_load_shared(&b, 4, 8, soff, .align_mul = 4)
+                     : nir_load_agx(&b, 4, 8, base, nir_ishl_imm(&b, idx, 2),
+                                    .format = PIPE_FORMAT_R8_UINT);
+               const unsigned reversed[4] = {3, 2, 1, 0};
+               const unsigned swapped[4] = {0, 2, 1, 3};
+               word = nir_pack_32_4x8(
+                  &b, mode == REVERSED  ? nir_swizzle(&b, v, reversed, 4)
+                      : mode == SWAPPED ? nir_swizzle(&b, v, swapped, 4)
+                                        : v);
+
+               nir_def *y = nir_channel(&b, v, 1);
+               nir_def *x16 = nir_u2u16(&b, nir_channel(&b, v, 0));
+               nir_def *y16 = nir_u2u16(&b, y);
+               nir_def *shifted = nir_ishl_imm(&b, y16, 8);
+               nir_def *other = NULL;
+               if (mode == USE_BYTE)
+                  other = nir_u2u32(&b, y);
+               else if (mode == USE_SHORT)
+                  other = nir_u2u32(&b, nir_imul_imm(&b, y16, 3));
+               else if (mode == USE_SHIFTED)
+                  other = nir_u2u32(&b, shifted);
+               else if (mode == USE_HALF)
+                  other = nir_u2u32(&b, nir_ior(&b, x16, shifted));
+               if (other)
+                  word = nir_ixor(&b, word, nir_imul_imm(&b, other, 5));
+            }
+            nir_store_agx(&b, word, out, idx, .format = PIPE_FORMAT_R32_UINT);
+
+            struct agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, chip);
+            key.no_preamble = true;
+            agx_preprocess_nir(b.shader);
+            struct agx_shader_part part = {};
+            EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+            const unsigned instrs = part.info.stats.instrs;
+            free(part.binary);
+            ralloc_free(b.shader);
+            return instrs;
+         };
+
+         SCOPED_TRACE(testing::Message()
+                      << "chip " << chip << " shared " << shared);
+         const unsigned word = compile(WORD);
+         /* The byte offset of the device load takes one shift. */
+         EXPECT_LE(compile(BYTES), word + !shared);
+         for (int mode = REVERSED; mode < NUM_MODES; ++mode)
+            EXPECT_GT(compile(mode), word + !shared) << "mode " << mode;
+      }
+   }
+}
+
 TEST(U8x4Hsum, Pack324x8G18GZeroCopyAndFallbackCompile)
 {
    struct agx_shader_key key = {};
