@@ -66,6 +66,7 @@ bool agx_nir_lower_bf_alu(struct nir_shader *shader);
 bool agx_nir_lower_f16dot2_fadd(struct nir_shader *shader);
 bool agx_nir_lower_dot_4x8(struct nir_shader *shader, bool half_operands);
 bool agx_nir_lower_float8(struct nir_shader *shader);
+bool agx_nir_lower_float8_agx3c(struct nir_shader *shader);
 bool agx_nir_msaa_tri_merge_safe(struct nir_shader *s, bool generated_blend);
 bool agx_nir_lower_g17p_tile_samples(struct nir_shader *s, unsigned nr_samples);
 bool agx_nir_lower_g18_tile_samples(struct nir_shader *s, unsigned nr_samples);

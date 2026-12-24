@@ -5,6 +5,10 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <string>
 #include <vector>
 #include <gtest/gtest.h>
 
@@ -13,7 +17,11 @@
 
 extern "C" {
 #include "compiler/nir/nir_builder.h"
+#include "agx3_compose/agx3_compose.h"
+#include "agx3_compose/agx3_decode.h"
+#include "agx_compile.h"
 #include "agx_nir.h"
+#include "util/bfloat.h"
 #include "util/float8.h"
 #include "util/half_float.h"
 #include "util/u_math.h"
@@ -450,6 +458,794 @@ TEST(AGXFloat8, FloatToE5M2RoundTripAndBorders)
          EXPECT_EQ(got_sat, exp_sat) << "sat " << std::hex << bits;
    }
    glsl_type_singleton_decref();
+}
+
+namespace {
+
+/* A shader whose inputs the lowering cannot see through. What it leaves is
+ * evaluated with the constant expressions of its instructions. */
+class float8_shader {
+ public:
+   nir_builder b;
+
+   float8_shader()
+   {
+      b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
+                                         "float8_agx3c");
+   }
+
+   ~float8_shader()
+   {
+      ralloc_free(b.shader);
+   }
+
+   nir_def *input(uint32_t bits, unsigned bit_size = 32)
+   {
+      nir_variable *var =
+         nir_local_variable_create(b.impl, glsl_uintN_t_type(bit_size), "in");
+      nir_store_var(&b, var, nir_imm_intN_t(&b, bits, bit_size), 1);
+      return nir_load_var(&b, var);
+   }
+
+   void output(nir_def *def)
+   {
+      const struct glsl_type *type =
+         glsl_vector_type(glsl_get_base_type(glsl_uintN_t_type(def->bit_size)),
+                          def->num_components);
+      nir_variable *var =
+         nir_variable_create(b.shader, nir_var_shader_out, type, "out");
+      nir_store_var(&b, var, def, nir_component_mask(def->num_components));
+   }
+
+   /* The AGX3C lowering, then the general one, as in agx_compile.c. Returns
+    * the names of what the first one leaves for the second. */
+   std::string lower()
+   {
+      EXPECT_TRUE(agx_nir_lower_float8_agx3c(b.shader));
+      nir_validate_shader(b.shader, "after agx_nir_lower_float8_agx3c");
+      std::string left;
+      for_each_alu([&](nir_alu_instr *alu) {
+         switch (alu->op) {
+         case nir_op_e4m3fn2f:
+         case nir_op_e5m22f:
+         case nir_op_f2e4m3fn:
+         case nir_op_f2e4m3fn_sat:
+         case nir_op_f2e4m3fn_satfn:
+         case nir_op_f2e5m2:
+         case nir_op_f2e5m2_sat:
+            left += nir_op_infos[alu->op].name;
+            break;
+         default:
+            break;
+         }
+      });
+      agx_nir_lower_float8(b.shader);
+      nir_validate_shader(b.shader, "after agx_nir_lower_float8");
+      nir_opt_dce(b.shader);
+      return left;
+   }
+
+   /* How many instructions have a name that starts with prefix */
+   unsigned count(const char *prefix)
+   {
+      unsigned n = 0;
+      for_each_alu([&](nir_alu_instr *alu) {
+         n += !strncmp(nir_op_infos[alu->op].name, prefix, strlen(prefix));
+      });
+      return n;
+   }
+
+   /* Whether each pack reads values that were fp16 right before */
+   bool packs_halves()
+   {
+      bool halves = true;
+      for_each_alu([&](nir_alu_instr *alu) {
+         if (strncmp(nir_op_infos[alu->op].name, "pack_e", 6))
+            return;
+         for (unsigned i = 0; i < 2; ++i) {
+            const nir_scalar src =
+               nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), i);
+            halves &= nir_scalar_is_alu(src) &&
+                      nir_scalar_alu_op(src) == nir_op_f2f32;
+         }
+      });
+      return halves;
+   }
+
+   /* How many values unpack_* instructions read */
+   unsigned count_unpacked()
+   {
+      std::vector<nir_def *> defs;
+      for_each_alu([&](nir_alu_instr *alu) {
+         if (strncmp(nir_op_infos[alu->op].name, "unpack_e", 8))
+            return;
+         for (nir_def *def : defs)
+            if (def == alu->src[0].src.ssa)
+               return;
+         defs.push_back(alu->src[0].src.ssa);
+      });
+      return defs.size();
+   }
+
+   /* The only load from memory */
+   nir_intrinsic_instr *load()
+   {
+      nir_intrinsic_instr *found = NULL;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global ||
+                intr->intrinsic == nir_intrinsic_load_shared) {
+               EXPECT_EQ(found, nullptr);
+               found = intr;
+            }
+         }
+      }
+      return found;
+   }
+
+   std::vector<uint32_t> fold()
+   {
+      nir_lower_vars_to_ssa(b.shader);
+      nir_opt_copy_prop(b.shader);
+      nir_opt_constant_folding(b.shader);
+
+      std::vector<uint32_t> values;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(instr)->intrinsic !=
+                   nir_intrinsic_store_deref)
+               continue;
+            nir_src src = nir_instr_as_intrinsic(instr)->src[1];
+            EXPECT_TRUE(nir_src_is_const(src));
+            for (unsigned i = 0;
+                 nir_src_is_const(src) && i < nir_src_num_components(src); ++i)
+               values.push_back(nir_src_comp_as_uint(src, i));
+         }
+      }
+      return values;
+   }
+
+ private:
+   void for_each_alu(const std::function<void(nir_alu_instr *)> &fn)
+   {
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu)
+               fn(nir_instr_as_alu(instr));
+         }
+      }
+   }
+};
+
+struct rounding {
+   nir_op op;
+   bool e5m2;
+   bool saturates;
+   const char *pack;
+   /* The instruction saturates finite values only. */
+   bool clamps_infinity;
+};
+
+static const struct rounding roundings[] = {
+   {nir_op_f2e4m3fn, false, false, "pack_e4m3fn_2x8", false},
+   {nir_op_f2e4m3fn_sat, false, true, "pack_e4m3fn_satfn_2x8", true},
+   {nir_op_f2e4m3fn_satfn, false, true, "pack_e4m3fn_satfn_2x8", false},
+   {nir_op_f2e5m2, true, false, "pack_e5m2_2x8", false},
+   {nir_op_f2e5m2_sat, true, true, "pack_e5m2_satfn_2x8", true},
+};
+
+static uint8_t
+round_reference(const struct rounding &r, uint32_t bits)
+{
+   const float f = uif(bits);
+   if (r.op == nir_op_f2e4m3fn_satfn && std::isinf(f))
+      return 0x7f;
+   if (r.e5m2)
+      return r.saturates ? _mesa_float_to_e5m2_sat(f) : _mesa_float_to_e5m2(f);
+   return r.saturates ? _mesa_float_to_e4m3fn_sat(f) : _mesa_float_to_e4m3fn(f);
+}
+
+static void
+expect_byte(const struct rounding &r, uint32_t input, uint8_t got)
+{
+   const uint8_t want = round_reference(r, input);
+   if (r.e5m2 ? is_e5m2_nan(want) : is_e4m3_nan(want)) {
+      EXPECT_TRUE(r.e5m2 ? is_e5m2_nan(got) : is_e4m3_nan(got))
+         << nir_op_infos[r.op].name << std::hex << " " << input;
+   } else {
+      EXPECT_EQ(got, want) << nir_op_infos[r.op].name << std::hex << " "
+                           << input;
+   }
+}
+
+static uint32_t
+widen_reference(bool e5m2, uint8_t byte)
+{
+   return fui(e5m2 ? _mesa_e5m2_to_float(byte) : _mesa_e4m3fn_to_float(byte));
+}
+
+/* Each step of both FP8 grids, the points halfway between them and their
+ * neighbours, from below the smallest subnormal to past the largest value,
+ * with infinities, NaNs and fp32 subnormals. */
+static std::vector<uint32_t>
+rounding_inputs()
+{
+   std::vector<uint32_t> inputs = {
+      0x00000000, 0x00000001, 0x007fffff, 0x00800000, 0x7f7fffff,
+      0x7f800000, 0x7f800001, 0x7fc00000, 0x7fffffff,
+   };
+   for (uint32_t e = 108; e <= 144; ++e) {
+      for (uint32_t m = 0; m < 16; ++m) {
+         for (int32_t d : {-1, 0, 1})
+            inputs.push_back(((e << 23) | (m << 19)) + d);
+      }
+   }
+   const size_t n = inputs.size();
+   for (size_t i = 0; i < n; ++i)
+      inputs.push_back(inputs[i] | 0x80000000u);
+   return inputs;
+}
+
+} /* namespace */
+
+/* Every encoding in every byte of a word, however the byte is cut out, to
+ * fp32, bfloat16 and fp16. E5M2 to fp16 stays the shift it is. */
+TEST(AGXFloat8, AGX3CWidensEveryEncoding)
+{
+   glsl_type_singleton_init_or_ref();
+   for (bool e5m2 : {false, true}) {
+      for (nir_op narrow : {nir_num_opcodes, nir_op_f2bf, nir_op_f2f16}) {
+         for (unsigned form = 0; form < 4; ++form) {
+            for (unsigned byte = 0; byte < 4; ++byte) {
+               for (unsigned i = 0; i < 256; i += form ? 51 : 1) {
+                  /* The bytes beside it differ in every bit. */
+                  const uint32_t word =
+                     (0x01010101u * (uint8_t)~i) ^ (0xffu << (8 * byte));
+                  float8_shader s;
+                  nir_def *x;
+                  switch (form) {
+                  case 0:
+                     x = nir_channel(
+                        &s.b, nir_unpack_32_4x8(&s.b, s.input(word)), byte);
+                     break;
+                  case 1:
+                     x = nir_u2u8(&s.b,
+                                  nir_ushr_imm(&s.b, s.input(word), 8 * byte));
+                     break;
+                  case 2:
+                     x = nir_u2u8(
+                        &s.b, nir_ushr_imm(
+                                 &s.b, s.input(word >> (16 * (byte / 2)), 16),
+                                 8 * (byte % 2)));
+                     break;
+                  default:
+                     x = s.input(i, 8);
+                     break;
+                  }
+                  nir_def *def = nir_build_alu1(
+                     &s.b, e5m2 ? nir_op_e5m22f : nir_op_e4m3fn2f, x);
+                  if (narrow != nir_num_opcodes)
+                     def = nir_build_alu1(&s.b, narrow, def);
+                  s.output(def);
+
+                  SCOPED_TRACE(testing::Message()
+                               << (e5m2 ? "e5m2 " : "e4m3 ") << i << " byte "
+                               << byte << " form " << form << " narrow "
+                               << narrow);
+                  const uint32_t f32 = widen_reference(e5m2, i);
+                  uint32_t want = f32;
+                  bool nan = is_f32_nan(f32);
+
+                  if (e5m2 && narrow == nir_op_f2f16) {
+                     /* Nothing for the native lowering to do */
+                     EXPECT_FALSE(agx_nir_lower_float8_agx3c(s.b.shader));
+                     EXPECT_TRUE(agx_nir_lower_float8(s.b.shader));
+                     nir_opt_dce(s.b.shader);
+                     EXPECT_EQ(s.count("unpack_e"), 0u);
+                  } else {
+                     EXPECT_EQ(s.lower(), "");
+                     EXPECT_EQ(s.count("unpack_e"), 1u);
+                     EXPECT_EQ(s.count("f2bf"), 0u);
+                  }
+
+                  const std::vector<uint32_t> got = s.fold();
+                  ASSERT_EQ(got.size(), 1u);
+                  if (narrow == nir_op_f2f16) {
+                     want = _mesa_float_to_half(uif(f32));
+                     nan &= is_f16_nan(got[0]);
+                  } else if (narrow == nir_op_f2bf) {
+                     want = _mesa_float_to_bfloat16_bits_rte(uif(f32));
+                     /* The widening is exact: nothing is lost in 16 bits. */
+                     EXPECT_EQ(want << 16, is_f32_nan(f32) ? want << 16 : f32);
+                     nan &= (got[0] & 0x7fff) > 0x7f80;
+                  } else {
+                     nan &= is_f32_nan(got[0]);
+                  }
+                  if (is_f32_nan(f32))
+                     EXPECT_TRUE(nan);
+                  else
+                     EXPECT_EQ(got[0], want);
+               }
+            }
+         }
+      }
+   }
+   glsl_type_singleton_decref();
+}
+
+/* Two neighbouring bytes take one instruction and keep their places. */
+TEST(AGXFloat8, AGX3CRoundsPairs)
+{
+   glsl_type_singleton_init_or_ref();
+   const std::vector<uint32_t> inputs = rounding_inputs();
+   for (const struct rounding &r : roundings) {
+      for (size_t i = 0; i < inputs.size(); ++i) {
+         const uint32_t x = inputs[i], y = inputs[(i * 7 + 5) % inputs.size()];
+         float8_shader s;
+         nir_def *lo = nir_build_alu1(&s.b, r.op, s.input(x));
+         nir_def *hi = nir_build_alu1(&s.b, r.op, s.input(y));
+         s.output(nir_vec2(&s.b, lo, hi));
+         EXPECT_EQ(s.lower(), "");
+         EXPECT_EQ(s.count("pack_e"), 1u);
+         EXPECT_EQ(s.count(r.pack), 1u);
+         EXPECT_EQ(s.count("bcsel"), r.clamps_infinity ? 2u : 0u);
+         const std::vector<uint32_t> got = s.fold();
+         ASSERT_EQ(got.size(), 2u);
+         expect_byte(r, x, got[0]);
+         expect_byte(r, y, got[1]);
+      }
+   }
+   glsl_type_singleton_decref();
+}
+
+/* The pack takes fp16 as it is, so nothing may come between the widening and
+ * the pack: infinity is clamped in front. */
+TEST(AGXFloat8, AGX3CRoundsHalves)
+{
+   glsl_type_singleton_init_or_ref();
+   std::vector<uint16_t> inputs = {0x0001, 0x03ff, 0x0400, 0x7bff, 0x7c00,
+                                   0x7c01, 0x7e00, 0x7fff};
+   for (uint32_t h = 0; h < 0x7c00; h += 0x35)
+      inputs.push_back(h);
+   for (const struct rounding &r : roundings) {
+      for (size_t i = 0; i < inputs.size(); ++i) {
+         const uint16_t x = inputs[i], y = inputs[inputs.size() - 1 - i] | 0x8000;
+         float8_shader s;
+         nir_def *lo =
+            nir_build_alu1(&s.b, r.op, nir_f2f32(&s.b, s.input(x, 16)));
+         nir_def *hi =
+            nir_build_alu1(&s.b, r.op, nir_f2f32(&s.b, s.input(y, 16)));
+         s.output(nir_vec2(&s.b, lo, hi));
+         EXPECT_EQ(s.lower(), "");
+         EXPECT_EQ(s.count(r.pack), 1u);
+         EXPECT_TRUE(s.packs_halves());
+         const std::vector<uint32_t> got = s.fold();
+         ASSERT_EQ(got.size(), 2u);
+         expect_byte(r, fui(_mesa_half_to_float(x)), got[0]);
+         expect_byte(r, fui(_mesa_half_to_float(y)), got[1]);
+      }
+   }
+   glsl_type_singleton_decref();
+}
+
+/* A vector takes a pack for every two of its bytes, whatever order they are
+ * computed in, and two formats never share one. */
+TEST(AGXFloat8, AGX3CPairsVectors)
+{
+   glsl_type_singleton_init_or_ref();
+   const uint32_t x[4] = {fui(1.0f), fui(-2.5f), fui(1000.0f), fui(0.01f)};
+   const unsigned orders[][4] = {{0, 1, 2, 3}, {3, 2, 1, 0}, {2, 0, 3, 1}};
+   for (const struct rounding &r : roundings) {
+      for (const auto &order : orders) {
+         for (unsigned n = 1; n <= 4; ++n) {
+            float8_shader s;
+            nir_def *bytes[4];
+            for (unsigned i : order)
+               bytes[i] = nir_build_alu1(&s.b, r.op, s.input(x[i]));
+            s.output(nir_vec(&s.b, bytes, n));
+            EXPECT_EQ(s.lower(), "");
+            EXPECT_EQ(s.count("pack_e"), DIV_ROUND_UP(n, 2));
+            const std::vector<uint32_t> got = s.fold();
+            ASSERT_EQ(got.size(), n);
+            for (unsigned i = 0; i < n; ++i)
+               expect_byte(r, x[i], got[i]);
+         }
+      }
+   }
+
+   float8_shader s;
+   nir_def *lo = nir_f2e4m3fn_sat(&s.b, s.input(x[2]));
+   nir_def *hi = nir_f2e5m2_sat(&s.b, s.input(x[2]));
+   s.output(nir_vec2(&s.b, lo, hi));
+   EXPECT_EQ(s.lower(), "");
+   EXPECT_EQ(s.count("pack_e4m3fn_satfn"), 1u);
+   EXPECT_EQ(s.count("pack_e5m2_satfn"), 1u);
+   const std::vector<uint32_t> got = s.fold();
+   ASSERT_EQ(got.size(), 2u);
+   EXPECT_EQ(got[0], _mesa_float_to_e4m3fn_sat(1000.0f));
+   EXPECT_EQ(got[1], _mesa_float_to_e5m2_sat(1000.0f));
+   glsl_type_singleton_decref();
+}
+
+/* Two bytes stored to an even address become one 16-bit store of
+ * lo | (hi << 8). The pack already gives that value. */
+TEST(AGXFloat8, AGX3CPairsReplaceByteMerge)
+{
+   glsl_type_singleton_init_or_ref();
+   for (bool swapped : {false, true}) {
+      float8_shader s;
+      nir_def *lo = nir_f2e4m3fn_sat(&s.b, s.input(fui(3.0f)));
+      nir_def *hi = nir_f2e4m3fn_sat(&s.b, s.input(fui(-0.75f)));
+      nir_def *x = nir_u2u16(&s.b, lo);
+      nir_def *y = nir_ishl_imm(&s.b, nir_u2u16(&s.b, hi), 8);
+      s.output(swapped ? nir_ior(&s.b, y, x) : nir_ior(&s.b, x, y));
+      EXPECT_EQ(s.lower(), "");
+      EXPECT_EQ(s.count("pack_e4m3fn_satfn"), 1u);
+      EXPECT_EQ(s.count("ior"), 0u);
+      EXPECT_EQ(s.count("ishl"), 0u);
+      const std::vector<uint32_t> got = s.fold();
+      ASSERT_EQ(got.size(), 1u);
+      EXPECT_EQ(got[0], _mesa_float_to_e4m3fn_sat(3.0f) |
+                           (_mesa_float_to_e4m3fn_sat(-0.75f) << 8));
+   }
+   glsl_type_singleton_decref();
+}
+
+/* Ways to put four bytes together to a word */
+enum word_form {
+   WORD_VECTOR,   /* a vector of bytes */
+   WORD_WIDENED,  /* the same after a detour through 16 bits */
+   WORD_SPLIT,    /* four scalars */
+   WORD_LEANING,  /* one after the other with shifts and ors */
+   WORD_BALANCED, /* in halves */
+   WORD_FORMS,
+};
+
+static nir_def *
+word_of_bytes(nir_builder *b, unsigned form, nir_def *const c[4])
+{
+   nir_def *v[4];
+
+   switch (form) {
+   case WORD_VECTOR:
+      return nir_pack_32_4x8(b, nir_vec4(b, c[0], c[1], c[2], c[3]));
+   case WORD_WIDENED: {
+      for (unsigned i = 0; i < 4; ++i)
+         v[i] = nir_u2u16(b, c[i]);
+      nir_def *wide = nir_vec(b, v, 4);
+      for (unsigned i = 0; i < 4; ++i)
+         v[i] = nir_u2u8(b, nir_channel(b, wide, i));
+      return nir_pack_32_4x8(b, nir_vec(b, v, 4));
+   }
+   case WORD_SPLIT:
+      return nir_pack_32_4x8_split(b, c[0], c[1], c[2], c[3]);
+   default:
+      break;
+   }
+
+   for (unsigned i = 0; i < 4; ++i)
+      v[i] = nir_u2u32(b, c[i]);
+
+   if (form == WORD_LEANING) {
+      nir_def *word = v[0];
+      for (unsigned i = 1; i < 4; ++i)
+         word = nir_ior(b, word, nir_ishl_imm(b, v[i], 8 * i));
+      return word;
+   }
+
+   assert(form == WORD_BALANCED);
+   nir_def *lo = nir_ior(b, v[0], nir_ishl_imm(b, v[1], 8));
+   nir_def *hi = nir_ior(b, v[2], nir_ishl_imm(b, v[3], 8));
+   return nir_ior(b, lo, nir_ishl_imm(b, hi, 16));
+}
+
+/* Four conversions that end up in one word are the two pairs it is made of. */
+TEST(AGXFloat8, AGX3CPairsWords)
+{
+   glsl_type_singleton_init_or_ref();
+   const uint32_t x[4] = {fui(1.0f), fui(-2.5f), fui(1000.0f), fui(0.01f)};
+   const unsigned orders[][4] = {{0, 1, 2, 3}, {3, 2, 1, 0}, {2, 0, 3, 1}};
+   for (const struct rounding &r : roundings) {
+      for (const auto &order : orders) {
+         for (unsigned form = 0; form < WORD_FORMS; ++form) {
+            SCOPED_TRACE(testing::Message()
+                         << nir_op_infos[r.op].name << " form " << form);
+            float8_shader s;
+            nir_def *bytes[4];
+            for (unsigned i : order)
+               bytes[i] = nir_build_alu1(&s.b, r.op, s.input(x[i]));
+            s.output(word_of_bytes(&s.b, form, bytes));
+
+            EXPECT_EQ(s.lower(), "");
+            EXPECT_EQ(s.count("pack_e"), 2u);
+            EXPECT_EQ(s.count(r.pack), 2u);
+            EXPECT_EQ(s.count("ior"), 0u);
+            EXPECT_EQ(s.count("ishl"), 0u);
+            EXPECT_EQ(s.count("pack_32_4x8"), 0u);
+
+            const std::vector<uint32_t> got = s.fold();
+            ASSERT_EQ(got.size(), 1u);
+            for (unsigned i = 0; i < 4; ++i)
+               expect_byte(r, x[i], got[0] >> (8 * i));
+         }
+      }
+   }
+   glsl_type_singleton_decref();
+}
+
+/* Other bytes of a word keep their places, next to a pair or between two
+ * conversions that are not next to each other. */
+TEST(AGXFloat8, AGX3CKeepsOtherBytes)
+{
+   glsl_type_singleton_init_or_ref();
+   const uint32_t x[4] = {fui(1.0f), fui(-2.5f), fui(1000.0f), fui(0.01f)};
+   const uint8_t plain[4] = {0xa5, 0x3c, 0x00, 0xff};
+   for (const struct rounding &r : roundings) {
+      for (unsigned converted = 0; converted < 16; ++converted) {
+         for (unsigned form = 0; form < WORD_FORMS; ++form) {
+            SCOPED_TRACE(testing::Message()
+                         << nir_op_infos[r.op].name << " form " << form
+                         << " converted " << converted);
+            float8_shader s;
+            nir_def *bytes[4];
+            for (unsigned i = 0; i < 4; ++i) {
+               bytes[i] = converted & (1 << i)
+                             ? nir_build_alu1(&s.b, r.op, s.input(x[i]))
+                             : s.input(plain[i], 8);
+            }
+            s.output(word_of_bytes(&s.b, form, bytes));
+
+            if (converted) {
+               EXPECT_EQ(s.lower(), "");
+               EXPECT_EQ(s.count("pack_e"), util_bitcount(converted) -
+                                               ((converted & 3) == 3) -
+                                               ((converted & 12) == 12));
+            } else {
+               EXPECT_FALSE(agx_nir_lower_float8_agx3c(s.b.shader));
+            }
+
+            const std::vector<uint32_t> got = s.fold();
+            ASSERT_EQ(got.size(), 1u);
+            for (unsigned i = 0; i < 4; ++i) {
+               if (converted & (1 << i))
+                  expect_byte(r, x[i], got[0] >> (8 * i));
+               else
+                  EXPECT_EQ((got[0] >> (8 * i)) & 0xff, plain[i]);
+            }
+         }
+      }
+   }
+   glsl_type_singleton_decref();
+}
+
+/* Bytes that only get widened are loaded as words where their address is that
+ * of a word, and each of them keeps its place. */
+TEST(AGXFloat8, AGX3CLoadsWords)
+{
+   glsl_type_singleton_init_or_ref();
+   enum { GLOBAL, SHARED, SHARED_ELEMENTS, USED_ELSEWHERE, FORMS };
+   /* No NaN in either format */
+   const uint8_t memory[8] = {0x01, 0x7b, 0x80, 0x3c, 0xb5, 0x00, 0x42, 0x17};
+   const struct {
+      unsigned mul, offset, align;
+   } places[] = {{1, 0, 1},  {2, 0, 2},  {4, 0, 4},  {4, 1, 1},
+                 {16, 2, 2}, {16, 4, 4}, {16, 6, 2}, {16, 0, 16}};
+   for (bool e5m2 : {false, true}) {
+      for (const auto &place : places) {
+         for (unsigned n : {1u, 2u, 3u, 4u, 8u}) {
+            for (unsigned form = 0; form < FORMS; ++form) {
+               SCOPED_TRACE(testing::Message()
+                            << "e5m2 " << e5m2 << " align " << place.mul << "+"
+                            << place.offset << " bytes " << n << " form "
+                            << form);
+               float8_shader s;
+               s.b.shader->info.shared_element_index_agx =
+                  form == SHARED_ELEMENTS;
+               nir_def *bytes;
+               if (form == SHARED || form == SHARED_ELEMENTS) {
+                  bytes = nir_load_shared(&s.b, n, 8, s.input(64),
+                                          .align_mul = place.mul,
+                                          .align_offset = place.offset);
+               } else {
+                  bytes = nir_load_global(&s.b, n, 8, s.input(64, 64),
+                                          .align_mul = place.mul,
+                                          .align_offset = place.offset);
+               }
+               for (unsigned i = 0; i < n; ++i) {
+                  s.output(nir_build_alu1(
+                     &s.b, e5m2 ? nir_op_e5m22f : nir_op_e4m3fn2f,
+                     nir_channel(&s.b, bytes, i)));
+               }
+               if (form == USED_ELSEWHERE)
+                  s.output(nir_channel(&s.b, bytes, 0));
+               nir_opt_copy_prop(s.b.shader);
+
+               EXPECT_EQ(s.lower(), "");
+               nir_intrinsic_instr *load = s.load();
+               ASSERT_NE(load, nullptr);
+               const unsigned word =
+                  form > SHARED ? 1 : MIN3(4u, place.align, n & -n);
+               EXPECT_EQ(load->def.bit_size, 8 * word);
+               EXPECT_EQ(load->def.num_components, n / word);
+               EXPECT_EQ(load->num_components, n / word);
+               EXPECT_EQ(nir_intrinsic_align(load), place.align);
+
+               nir_const_value words[8] = {};
+               for (unsigned i = 0; i < n; ++i)
+                  words[i / word].u64 |= uint64_t(memory[i])
+                                         << (8 * (i % word));
+               s.b.cursor = nir_after_instr(&load->instr);
+               nir_def_rewrite_uses(
+                  &load->def, nir_build_imm(&s.b, n / word, 8 * word, words));
+               const std::vector<uint32_t> got = s.fold();
+               ASSERT_EQ(got.size(), n + (form == USED_ELSEWHERE));
+               for (unsigned i = 0; i < n; ++i)
+                  EXPECT_EQ(got[i], widen_reference(e5m2, memory[i]));
+               if (form == USED_ELSEWHERE) {
+                  EXPECT_EQ(got[n], memory[0]);
+               }
+            }
+         }
+      }
+   }
+   glsl_type_singleton_decref();
+}
+
+/* Values that only pass through FP8 to be rounded share a pack and an unpack,
+ * unless the second one is not there yet when the first one is read. */
+TEST(AGXFloat8, AGX3CPairsRoundTrips)
+{
+   glsl_type_singleton_init_or_ref();
+   enum { ROUND_FIRST, READ_BETWEEN, LATE_INPUT, DEPENDENT, FORMS };
+   const std::vector<uint32_t> inputs = rounding_inputs();
+   for (const struct rounding &r : roundings) {
+      const nir_op widen = r.e5m2 ? nir_op_e5m22f : nir_op_e4m3fn2f;
+      for (unsigned form = 0; form < FORMS; ++form) {
+         const bool dependent = form == DEPENDENT;
+         const bool pairs = form == ROUND_FIRST || form == READ_BETWEEN;
+         for (size_t i = 0; i < inputs.size(); i += pairs ? 11 : 97) {
+            const uint32_t x = inputs[i];
+            uint32_t y = inputs[(i * 5 + 3) % inputs.size()];
+            float8_shader s;
+            nir_def *in_x = s.input(x);
+            nir_def *in_y = pairs ? s.input(y) : NULL;
+            nir_def *p = nir_build_alu1(&s.b, r.op, in_x);
+            nir_def *q =
+               form == ROUND_FIRST ? nir_build_alu1(&s.b, r.op, in_y) : NULL;
+            nir_def *a = nir_build_alu1(&s.b, widen, p);
+            if (form == LATE_INPUT)
+               in_y = s.input(y);
+            else if (dependent)
+               in_y = nir_fmul_imm(&s.b, a, -0.5);
+            if (!q)
+               q = nir_build_alu1(&s.b, r.op, in_y);
+            nir_def *c = nir_build_alu1(&s.b, widen, q);
+            s.output(nir_vec2(&s.b, a, c));
+
+            SCOPED_TRACE(testing::Message()
+                         << nir_op_infos[r.op].name << " form " << form);
+            EXPECT_EQ(s.lower(), "");
+            EXPECT_EQ(s.count("pack_e"), pairs ? 1u : 2u);
+            EXPECT_EQ(s.count("unpack_e"), 2u);
+            EXPECT_EQ(s.count_unpacked(), pairs ? 1u : 2u);
+
+            const std::vector<uint32_t> got = s.fold();
+            ASSERT_EQ(got.size(), 2u);
+            const uint32_t want_a =
+               widen_reference(r.e5m2, round_reference(r, x));
+            if (is_f32_nan(want_a)) {
+               EXPECT_TRUE(is_f32_nan(got[0])) << std::hex << x;
+               /* The sign and payload of a NaN are free. */
+               if (dependent)
+                  continue;
+            } else {
+               EXPECT_EQ(got[0], want_a) << std::hex << x;
+               if (dependent)
+                  y = fui(uif(want_a) * -0.5f);
+            }
+            const uint32_t want_c =
+               widen_reference(r.e5m2, round_reference(r, y));
+            if (is_f32_nan(want_c))
+               EXPECT_TRUE(is_f32_nan(got[1])) << std::hex << y;
+            else
+               EXPECT_EQ(got[1], want_c) << std::hex << y;
+         }
+      }
+   }
+   glsl_type_singleton_decref();
+}
+
+/* Four bytes loaded and stored by a whole shader: the instructions in the
+ * binary, and none at all on the chips without them. */
+TEST(AGXFloat8, AGX3CInstructionCounts)
+{
+   const struct {
+      enum agx_chip chip;
+      bool native;
+   } targets[] = {
+      {AGX_CHIP_G17C, true},
+      {AGX_CHIP_G17P, false},
+      {AGX_CHIP_G18G, false},
+      {AGX_CHIP_G16G, false},
+   };
+   /* Two conversions, a load, a store and their addresses, and two more
+    * instructions for each infinity to clamp */
+   const struct {
+      nir_op op;
+      bool narrow;
+      unsigned format, saturate, instrs;
+   } conversions[] = {
+      {nir_op_e4m3fn2f, false, 1, 0, 16},
+      {nir_op_e5m22f, false, 2, 0, 16},
+      {nir_op_f2e4m3fn, true, 1, 0, 16},
+      {nir_op_f2e4m3fn_satfn, true, 1, 1, 16},
+      {nir_op_f2e4m3fn_sat, true, 1, 1, 24},
+      {nir_op_f2e5m2, true, 2, 0, 16},
+      {nir_op_f2e5m2_sat, true, 2, 1, 24},
+   };
+   for (const auto &t : targets) {
+      for (const auto &conv : conversions) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "float8_counts");
+         nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+         nir_def *data[4];
+         if (conv.narrow) {
+            nir_def *f = nir_load_global(&b, 4, 32, addr, .align_mul = 16);
+            for (unsigned i = 0; i < 4; ++i)
+               data[i] = nir_build_alu1(&b, conv.op, nir_channel(&b, f, i));
+            nir_store_global(&b, nir_vec(&b, data, 4),
+                             nir_iadd_imm(&b, addr, 16), .align_mul = 4);
+         } else {
+            nir_def *bytes = nir_load_global(&b, 4, 8, addr, .align_mul = 4);
+            for (unsigned i = 0; i < 4; ++i)
+               data[i] =
+                  nir_build_alu1(&b, conv.op, nir_channel(&b, bytes, i));
+            nir_store_global(&b, nir_vec(&b, data, 4),
+                             nir_iadd_imm(&b, addr, 16), .align_mul = 16);
+         }
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, t.chip);
+         key.no_preamble = true;
+         key.reserved_preamble = 16;
+         agx_preprocess_nir(b.shader);
+         agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+
+         SCOPED_TRACE(testing::Message() << "chip " << t.chip << " "
+                                         << nir_op_infos[conv.op].name);
+         if (t.native) {
+            const uint8_t *code = static_cast<const uint8_t *>(part.binary);
+            const enum agx3_mnemonic mn =
+               conv.narrow ? AGX3_MN_packhfp8 : AGX3_MN_unpackhfp8;
+            const unsigned len = conv.narrow ? 12 : 10;
+            unsigned found = 0;
+            for (size_t i = 0; i + len <= part.info.binary_size; i += 2) {
+               uint64_t fields[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(&agx3c_table, code + i, len, mn, fields) >=
+                   0) {
+                  EXPECT_EQ(fields[conv.narrow ? 59 : 40], conv.format);
+                  EXPECT_EQ(fields[58], conv.saturate);
+                  ++found;
+                  i += len - 2;
+               }
+            }
+            EXPECT_EQ(found, 2u);
+            EXPECT_LE(part.info.stats.instrs, conv.instrs);
+         } else {
+            EXPECT_GT(part.info.stats.instrs, 24u);
+         }
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
 }
 
 TEST(AGXFloat8, CmatLoweringValidates)

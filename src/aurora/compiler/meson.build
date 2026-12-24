@@ -8,6 +8,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_cmat_sw.c',
   'agx_nir_lower_dot_4x8.c',
   'agx_nir_lower_float8.c',
+  'agx_nir_lower_float8_agx3c.c',
   'agx_nir_match_gemm.c',
   'agx_dce.c',
   'agx_liveness.c',
