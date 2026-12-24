@@ -821,6 +821,23 @@ tiled_muladd(nir_builder *b, nir_def *a, nir_def *bb, nir_def *c,
    return nir_vec(b, out, 8);
 }
 
+/* An 8x8 piece of an integer product. The 8x8 matmad only takes floats, but an
+ * element of the piece is at most 8 * 255 * 255, so FP32 holds it and every
+ * partial sum exactly.
+ */
+static nir_def *
+integer_muladd8(nir_builder *b, nir_def *a, enum glsl_base_type a_type,
+                nir_def *bb, enum glsl_base_type b_type, nir_def *c, bool sat)
+{
+   nir_def *product = nir_cmat_muladd_agx(
+      b, convert_matrix_value(b, a, a_type, GLSL_TYPE_FLOAT, false),
+      convert_matrix_value(b, bb, b_type, GLSL_TYPE_FLOAT, false),
+      nir_imm_zero(b, 2, 32), .src_type = nir_type_float32,
+      .src_type2 = nir_type_float32);
+   product = nir_f2i32(b, product);
+   return sat ? nir_iadd_sat(b, c, product) : nir_iadd(b, c, product);
+}
+
 static bool
 lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
                    bool native_f16_accum8, bool widen_bf16_inputs,
@@ -1003,11 +1020,19 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          matrix_desc(intr->src[0]).element_type, signed_mask & NIR_CMAT_RESULT_SIGNED);
       const unsigned rows = matrix_desc(intr->src[1]).rows;
       if (input == GLSL_TYPE_INT8 || input == GLSL_TYPE_UINT8) {
-         assert(rows == 16 && !tiled16 &&
-                (input_b == GLSL_TYPE_INT8 || input_b == GLSL_TYPE_UINT8) &&
+         assert((input_b == GLSL_TYPE_INT8 || input_b == GLSL_TYPE_UINT8) &&
                 (accum == GLSL_TYPE_INT || accum == GLSL_TYPE_UINT) &&
                 result == accum &&
                 (!nir_intrinsic_saturate(intr) || accum == GLSL_TYPE_INT));
+         if (rows == 8) {
+            store_matrix(b, intr->src[0],
+                         integer_muladd8(b, load_matrix(b, intr->src[1]), input,
+                                         load_matrix(b, intr->src[2]), input_b,
+                                         load_matrix(b, intr->src[3]),
+                                         nir_intrinsic_saturate(intr)));
+            break;
+         }
+         assert(rows == 16 && !tiled16);
          nir_def *a = pack_8x8_to_2x32(b, load_matrix(b, intr->src[1]));
          nir_def *bb = pack_8x8_to_2x32(b, load_matrix(b, intr->src[2]));
          nir_def *c = load_matrix(b, intr->src[3]);
@@ -3712,9 +3737,9 @@ k_order_visible(nir_shader *nir)
    return false;
 }
 
-/* Only integer products and 2x2 reductions require 16x16 pieces.
- * For 8x8 products, lower_cmat widens FP8 inputs to FP16 and mixed
- * FP16/BF16 inputs to FP32 before emitting matmad.
+/* Only 2x2 reductions require 16x16 pieces. lower_cmat has a form of every
+ * product for 8x8 ones: it widens FP8 inputs to FP16, and integer and mixed
+ * FP16/BF16 inputs to FP32, before emitting matmad.
  */
 static bool
 needs_16x16_pieces(nir_shader *nir)
@@ -3725,16 +3750,6 @@ needs_16x16_pieces(nir_shader *nir)
             if (instr->type == nir_instr_type_cmat_call &&
                 nir_instr_as_cmat_call(instr)->op == nir_cmat_call_op_reduce_2x2)
                return true;
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic == nir_intrinsic_cmat_muladd) {
-               enum glsl_base_type a_type = matrix_desc(intr->src[1]).element_type;
-               enum glsl_base_type b_type = matrix_desc(intr->src[2]).element_type;
-               if (a_type == GLSL_TYPE_INT8 || a_type == GLSL_TYPE_UINT8 ||
-                   b_type == GLSL_TYPE_INT8 || b_type == GLSL_TYPE_UINT8)
-                  return true;
-            }
          }
       }
    }
@@ -3749,8 +3764,8 @@ needs_16x16_pieces(nir_shader *nir)
  * and with 16x16 pieces such matrices stay whole beside larger ones.
  * A shader with a larger matrix that is a multiple of 8 but not of 16 (the
  * result of a reduction of an 8x8 matrix that changes its dimensions, say)
- * is split into 8x8 pieces instead, unless it has integer products or
- * 2x2 reductions, which need 16x16 matrices.
+ * is split into 8x8 pieces instead, unless it has 2x2 reductions, which need
+ * 16x16 matrices.
  * *pairing is whether the pieces of A and B matrices whose K is a multiple of
  * 64 take K paired 64 deep (the tensor loads' comment).
  */
@@ -4205,25 +4220,6 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
    }
    unsigned num_sg = (unsigned)(wg_size / 32);
 
-   bool has_2x2 = false;
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_cmat_call &&
-                nir_instr_as_cmat_call(instr)->op == nir_cmat_call_op_reduce_2x2)
-               has_2x2 = true;
-            if (instr->type == nir_instr_type_intrinsic) {
-               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-               if (intr->intrinsic == nir_intrinsic_cmat_muladd) {
-                  enum glsl_base_type t = matrix_desc(intr->src[1]).element_type;
-                  if (t == GLSL_TYPE_INT8 || t == GLSL_TYPE_UINT8)
-                     has_2x2 = true;
-               }
-            }
-         }
-      }
-   }
-
    /* A is replicated across subgroup columns and B across rows. For
     * shaders using only one operand, split its distributed dimension as
     * far as the tile permits instead of duplicating a large live matrix.
@@ -4237,11 +4233,13 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
 
    /* Choose (sg_m, sg_n) with sg_m * sg_n == num_sg: prefer 16x16 tiles,
     * falling back to 8x8 tiles when needed (e.g. 32x16@128 or 32x32@256).
+    * Integer products are only offered at shapes that fit 16x16 tiles, but
+    * another matrix of the shader can still rule those out.
     */
    unsigned best_sg_m = 0, best_sg_n = 0, tile_gran = 0;
    for (unsigned pass = 0; pass < 2 && !best_sg_m; ++pass) {
       unsigned gran = pass == 0 ? 16 : 8;
-      if (gran == 8 && has_2x2)
+      if (gran == 8 && needs_16x16_pieces(nir))
          continue;
       unsigned best_cost = UINT32_MAX;
       for (unsigned m = 1; m <= num_sg; ++m) {

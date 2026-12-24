@@ -1320,21 +1320,38 @@ hk_sparse_address_space_size(const struct agx_device *dev)
    return size;
 }
 
-/* Share the workgroup sizes between the property and the shape query. */
-static const struct {
+/* The workgroup shapes of cooperative matrices, shared between the workgroup
+ * size limit and the shape query. Each subgroup of 32 invocations holds one
+ * tile of the accumulator. Floating-point products can be made of 8x8 tiles,
+ * but the integer GEMM is 16x16x16 only, so its shapes are those that give
+ * every subgroup a whole 16x16 tile.
+ */
+struct hk_cmat_wg_shape {
    uint32_t wg_invocations;
    uint32_t m_gran, n_gran, k_gran;
-} cmat_wg_shapes[] = {
+};
+
+static const struct hk_cmat_wg_shape cmat_wg_shapes[] = {
    {128, 32, 16, 16},
    {256, 32, 32, 16},
 };
+
+static const struct hk_cmat_wg_shape cmat_wg_shapes_int8[] = {
+   {128, 32, 32, 16},
+   {256, 64, 32, 16},
+};
+static_assert(ARRAY_SIZE(cmat_wg_shapes_int8) == ARRAY_SIZE(cmat_wg_shapes),
+              "one integer shape for each workgroup size");
 
 static uint32_t
 hk_cmat_max_workgroup_size(void)
 {
    uint32_t max_size = 0;
-   for (unsigned i = 0; i < ARRAY_SIZE(cmat_wg_shapes); ++i)
+   for (unsigned i = 0; i < ARRAY_SIZE(cmat_wg_shapes); ++i) {
+      assert(cmat_wg_shapes_int8[i].wg_invocations ==
+             cmat_wg_shapes[i].wg_invocations);
       max_size = MAX2(max_size, cmat_wg_shapes[i].wg_invocations);
+   }
    return max_size;
 }
 
@@ -3485,10 +3502,11 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
    if (pdev->vk.supported_features.cooperativeMatrixWorkgroupScope) {
       for (unsigned w = 0; w < ARRAY_SIZE(cmat_wg_shapes); ++w) {
          for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
-            if (!gemm16 && (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
-                      configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR))
-         continue;
-      if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
+            const bool int8 = configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
+                              configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR;
+            if (!gemm16 && int8)
+               continue;
+            if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
                           configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
                continue;
             if (!fp8 && (configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
@@ -3496,21 +3514,19 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
                          configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
                          configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT))
                continue;
-            /* 32x16@128 and 32x32@256 split to 8x8 subgroup tiles; iGeMM16x16x16 is 16x16 only. */
-            if (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
-                configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR)
-               continue;
+            const struct hk_cmat_wg_shape *shape =
+               int8 ? &cmat_wg_shapes_int8[w] : &cmat_wg_shapes[w];
             vk_outarray_append_typed(VkCooperativeMatrixFlexibleDimensionsPropertiesNV, &out, p) {
                *p = (VkCooperativeMatrixFlexibleDimensionsPropertiesNV) {
                   .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_FLEXIBLE_DIMENSIONS_PROPERTIES_NV,
-                  .MGranularity = cmat_wg_shapes[w].m_gran,
-                  .NGranularity = cmat_wg_shapes[w].n_gran,
-                  .KGranularity = cmat_wg_shapes[w].k_gran,
+                  .MGranularity = shape->m_gran,
+                  .NGranularity = shape->n_gran,
+                  .KGranularity = shape->k_gran,
                   .AType = configs[i].a, .BType = configs[i].b,
                   .CType = configs[i].c, .ResultType = configs[i].c,
-                  .saturatingAccumulation = VK_FALSE,
+                  .saturatingAccumulation = configs[i].sat,
                   .scope = VK_SCOPE_WORKGROUP_KHR,
-                  .workgroupInvocations = cmat_wg_shapes[w].wg_invocations,
+                  .workgroupInvocations = shape->wg_invocations,
                };
             }
          }
