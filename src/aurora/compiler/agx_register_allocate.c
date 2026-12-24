@@ -3249,6 +3249,9 @@ pick_phi_unclaimed(struct ra_ctx *rctx, agx_instr *I, unsigned d,
  * channel. If the webs of the channels already have registers, put the vector
  * where most of its channels line up with them. Any other place costs a copy
  * per channel, and a swap when several vectors trade places.
+ *
+ * The same goes for a matrix operand that several vectors are loaded for. The
+ * first of them picks the registers of the operand.
  */
 static bool
 pick_split_phi_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
@@ -3269,9 +3272,13 @@ pick_split_phi_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
           ra_class_for_index(split->dest[i]) != cls)
          continue;
 
-      const struct phi_web_node *web =
-         &rctx->phi_web[phi_web_find(rctx->phi_web, split->dest[i].value)];
+      const unsigned root = phi_web_find(rctx->phi_web, split->dest[i].value);
+      const struct phi_web_node *web = &rctx->phi_web[root];
       const unsigned offset = i * agx_size_align_16(split->dest[i].size);
+
+      if (cls == RA_GPR)
+         place_matrix_group(rctx, root, minimum, limit);
+
       if (!web->assigned || web->reg < offset)
          continue;
 
