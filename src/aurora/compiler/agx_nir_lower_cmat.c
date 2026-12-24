@@ -611,6 +611,12 @@ matrix_memory(nir_builder *b, nir_intrinsic_instr *intr, unsigned element,
    return matrix_memory_at(b, intr, element, 0, robust_ssbo);
 }
 
+static bool
+is_float8(enum glsl_base_type type)
+{
+   return type == GLSL_TYPE_FLOAT_E4M3FN || type == GLSL_TYPE_FLOAT_E5M2;
+}
+
 static nir_def *
 convert_matrix_value(nir_builder *b, nir_def *value,
                      enum glsl_base_type src, enum glsl_base_type dst,
@@ -971,12 +977,14 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          b->shader, intr, glsl_base_type_bit_size(desc.element_type) / 8, width);
       /* Four INT8 elements are loaded as the word they are: that is how the
        * GEMM takes its operands (pack_8x8_to_2x32), so where they are in order
-       * the unpacking folds away against the packing. FP8 ones are widened one
-       * by one instead.
+       * the unpacking folds away against the packing. AGX3C, the one without
+       * tiled16, widens FP8 elements from the halves of a word as well;
+       * elsewhere they are widened one by one.
        */
       const bool word = !store && width == 4 && run_align == 4 &&
                         (desc.element_type == GLSL_TYPE_INT8 ||
-                         desc.element_type == GLSL_TYPE_UINT8);
+                         desc.element_type == GLSL_TYPE_UINT8 ||
+                         (is_float8(desc.element_type) && !tiled16));
       for (unsigned i = 0; i < count; ++i) {
          if (i & component_mask)
             continue;
@@ -1049,19 +1057,23 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       assert(!nir_intrinsic_saturate(intr));
       nir_def *a = load_matrix(b, intr->src[1]);
       nir_def *bb = load_matrix(b, intr->src[2]);
-      /* Every E4M3FN and E5M2 value is exactly representable in FP16, so widen
-       * FP8 operands to FP16 and execute on the native FP16 matrix hardware. */
-      if (input == GLSL_TYPE_FLOAT_E4M3FN || input == GLSL_TYPE_FLOAT_E5M2) {
+      /* Every E4M3FN and E5M2 value is exactly representable in FP16 and in
+       * BF16, so widen FP8 operands and execute on the native matrix hardware.
+       * AGX3C, the one without tiled16, widens two elements to BF16 in one
+       * instruction, where FP16 would take another one for each of them. */
+      const enum glsl_base_type fp8_wide =
+         tiled16 ? GLSL_TYPE_FLOAT16 : GLSL_TYPE_BFLOAT16;
+      if (is_float8(input)) {
          b->fp_math_ctrl = nir_fp_exact;
-         a = convert_matrix_value(b, a, input, GLSL_TYPE_FLOAT16, false);
+         a = convert_matrix_value(b, a, input, fp8_wide, false);
          b->fp_math_ctrl = nir_fp_fast_math;
-         input = GLSL_TYPE_FLOAT16;
+         input = fp8_wide;
       }
-      if (input_b == GLSL_TYPE_FLOAT_E4M3FN || input_b == GLSL_TYPE_FLOAT_E5M2) {
+      if (is_float8(input_b)) {
          b->fp_math_ctrl = nir_fp_exact;
-         bb = convert_matrix_value(b, bb, input_b, GLSL_TYPE_FLOAT16, false);
+         bb = convert_matrix_value(b, bb, input_b, fp8_wide, false);
          b->fp_math_ctrl = nir_fp_fast_math;
-         input_b = GLSL_TYPE_FLOAT16;
+         input_b = fp8_wide;
       }
       /* Whether the product is made of 8x8 matmads: an 8x8 one, or a 16x16
        * one in tiles (tiled16). */
@@ -3233,7 +3245,7 @@ k_order_visible(nir_shader *nir)
 }
 
 /* Only 2x2 reductions require 16x16 pieces. lower_cmat has a form of every
- * product for 8x8 ones: it widens FP8 inputs to FP16, and integer and mixed
+ * product for 8x8 ones: it widens FP8 inputs to 16 bits, and integer and mixed
  * FP16/BF16 inputs to FP32, before emitting matmad.
  */
 static bool
