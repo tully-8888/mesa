@@ -2156,6 +2156,25 @@ unop_numeric_convert("e5m22f", tfloat32, tuint8, "_mesa_e5m2_to_float(src0)")
 unop_numeric_convert("f2e5m2", tuint8, tfloat32, "_mesa_float_to_e5m2(src0)")
 unop_numeric_convert("f2e5m2_sat", tuint8, tfloat32, "_mesa_float_to_e5m2_sat(src0)")
 
+# AGX3C converts two floats to the two FP8 bytes of a 16-bit value, and back, in
+# one instruction. src0 and lane x are the low byte. Like f2e4m3fn_satfn, the
+# satfn ones clamp finite values but not infinity. The bf16 lanes are exact:
+# bfloat16 has every value of both FP8 formats.
+for fp8 in ["e4m3fn", "e5m2"]:
+   pack = f"_mesa_float_to_{fp8}"
+   for sat, expr in [("", f"{pack}(X)"),
+                     ("_satfn", f"(isinf(X) ? {pack}(X) : {pack}_sat(X))")]:
+      opcode(f"pack_{fp8}{sat}_2x8_split_agx3", 0, tuint16, [0, 0],
+             [tfloat32, tfloat32], False, "",
+             f"{expr} | ".replace("X", "src0") +
+             f"({expr} << 8)".replace("X", "src1"))
+   for lane, byte in [("x", "src0 & 0xff"), ("y", "src0 >> 8")]:
+      unop_convert(f"unpack_{fp8}_2x8_split_{lane}_agx3", tfloat32, tuint16,
+                   f"_mesa_{fp8}_to_float({byte})")
+      unop_convert(f"unpack_{fp8}_2x8_bf16_split_{lane}_agx3", tuint16, tuint16,
+                   "_mesa_float_to_bfloat16_bits_rte("
+                   f"_mesa_{fp8}_to_float({byte}))")
+
 
 opcode("f16dot2_fadd", 1, tfloat, [2, 2, 1], [tfloat16, tfloat16, tfloat],
        False, _2src_commutative, """

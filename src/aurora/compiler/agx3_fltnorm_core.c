@@ -501,6 +501,103 @@ agx3_normflt_encode(enum agx_isa_encoding enc,
    return false;
 }
 
+static bool
+fp8_format_ok(uint8_t format)
+{
+   return format == AGX3_FP8_E4M3 || format == AGX3_FP8_E5M2;
+}
+
+bool
+agx3_packfp8_encode(enum agx_isa_encoding enc,
+                    const struct agx3_packfp8_desc *d,
+                    uint8_t out[AGX3_FLTNORM_MAX_LENGTH], uint8_t *len)
+{
+   if (out == NULL || len == NULL || d == NULL)
+      return false;
+   memset(out, 0, AGX3_FLTNORM_MAX_LENGTH);
+   *len = 0;
+
+   if (enc != AGX_ISA_ENCODING_AGX3C || d->dest >= 256 ||
+       !fp8_format_ok(d->format) || (d->wait_mask & ~wait_limit(enc)))
+      return false;
+
+   static const struct src_fields lanes[2] = {
+      {
+         .f_kind = 23, .f_imm = 15, .f_reg = 16, .f_uniform = 17,
+         .f_width = 24, .f_live = 25, .f_kill = 27, .f_abs = 28, .f_neg = 29,
+      },
+      {
+         .f_kind = 40, .f_imm = 32, .f_reg = 33, .f_uniform = 34,
+         .f_width = 41, .f_live = 42, .f_kill = 44, .f_abs = 45, .f_neg = 46,
+      },
+   };
+   const struct agx3_field_kv base[] = {
+      KV(9, 2), KV(10, 1), KV(48, 3), KV(49, 117), KV(60, 1),
+   };
+
+   struct agx3_field_kv ov[24];
+   unsigned n = 0;
+   ov[n++] = (struct agx3_field_kv)KV(2, d->dest);
+   ov[n++] = (struct agx3_field_kv)KV(58, d->saturate);
+   ov[n++] = (struct agx3_field_kv)KV(59, d->format);
+   for (unsigned i = 0; i < 2; ++i)
+      if (!append_src(enc, ov, &n, &d->src[i], &lanes[i]))
+         return false;
+   for (unsigned i = 0; i < nslots(enc); ++i)
+      if (d->wait_mask & (1u << i))
+         ov[n++] = (struct agx3_field_kv)KV(50 + i, 1);
+
+   if (agx3_bind_compose(enc, AGX3_MN_packhfp8, agx3_bind_ep(enc, 0), base,
+                         sizeof(base) / sizeof(base[0]), ov, n, out, len))
+      return true;
+
+   memset(out, 0, AGX3_FLTNORM_MAX_LENGTH);
+   *len = 0;
+   return false;
+}
+
+bool
+agx3_unpackfp8_encode(enum agx_isa_encoding enc,
+                      const struct agx3_unpackfp8_desc *d,
+                      uint8_t out[AGX3_FLTNORM_MAX_LENGTH], uint8_t *len)
+{
+   if (out == NULL || len == NULL || d == NULL)
+      return false;
+   memset(out, 0, AGX3_FLTNORM_MAX_LENGTH);
+   *len = 0;
+
+   if (enc != AGX_ISA_ENCODING_AGX3C || d->dest >= 256 || d->src >= 256 ||
+       (!d->dest_bf16 && (d->dest & 1)) || !fp8_format_ok(d->format) ||
+       (d->wait_mask & ~wait_limit(enc)))
+      return false;
+
+   const struct agx3_field_kv base[] = {
+      KV(9, 2),  KV(10, d->dest_bf16 ? 4 : 2),
+      KV(25, 2), KV(26, 1),
+      KV(30, 3), KV(31, 192),
+      KV(41, 1),
+   };
+
+   struct agx3_field_kv ov[13];
+   unsigned n = 0;
+   ov[n++] = (struct agx3_field_kv)KV(2, d->dest);
+   ov[n++] = (struct agx3_field_kv)KV(11, d->dest_hint);
+   ov[n++] = (struct agx3_field_kv)KV(18, d->src);
+   ov[n++] = (struct agx3_field_kv)KV(d->src_kill ? 29 : 27, 1);
+   ov[n++] = (struct agx3_field_kv)KV(40, d->format);
+   for (unsigned i = 0; i < nslots(enc); ++i)
+      if (d->wait_mask & (1u << i))
+         ov[n++] = (struct agx3_field_kv)KV(32 + i, 1);
+
+   if (agx3_bind_compose(enc, AGX3_MN_unpackhfp8, agx3_bind_ep(enc, 0), base,
+                         sizeof(base) / sizeof(base[0]), ov, n, out, len))
+      return true;
+
+   memset(out, 0, AGX3_FLTNORM_MAX_LENGTH);
+   *len = 0;
+   return false;
+}
+
 /* Fresh Apple RGB10A2Unorm pipelines, with dead sources and a second float32
  * attachment that retains all sources, establish both lifetime encodings.
  * One native conversion replaces per-channel multiply/convert/shift/or work.

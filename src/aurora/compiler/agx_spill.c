@@ -626,6 +626,8 @@ can_repeat_alu(const agx_context *ctx, const agx_instr *I)
    case AGX_OPCODE_CONVERT:
    case AGX_OPCODE_FLTNORM_AGX3:
    case AGX_OPCODE_NORMFLT_AGX3:
+   case AGX_OPCODE_PACKFP8_AGX3:
+   case AGX_OPCODE_UNPACKFP8_AGX3:
    case AGX_OPCODE_PACK_RGB10A2_AGX3:
    case AGX_OPCODE_UNPACK_RGB10A2_AGX3:
    case AGX_OPCODE_BITTEST_SELECT_AGX3:

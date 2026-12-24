@@ -361,6 +361,51 @@ bool agx3_normflt_encode(enum agx_isa_encoding enc,
                          const struct agx3_normflt_desc *d,
                          uint8_t out[AGX3_FLTNORM_MAX_LENGTH], uint8_t *len);
 
+/*
+ * packhfp8 and unpackhfp8, AGX3c only: two floats to the two FP8 bytes of a
+ * 16-bit register and back, the first lane in the low byte. The operands are
+ * those of fltnorm and normflt under the sub-opcodes f49 = 117 and f31 = 192.
+ *
+ *   packhfp8    f59 format, f58 saturate, f60 = 1 for the second lane.
+ *               Register sources are fp32 (f24 / f41 = 2) or fp16 (1).
+ *   unpackhfp8  f40 format, f41 = 1 for the second lane. The lanes are fp32
+ *               (f10 = 2) or bfloat16 (f10 = 4); there is no fp16 result.
+ *
+ * Saturation gives the largest value for finite sources that are too large.
+ * Infinities still become NaN in E4M3 and infinity in E5M2.
+ */
+enum agx3_fp8_format {
+   /* 0 is an E4M3 that has infinities, unlike the one of the APIs. */
+   AGX3_FP8_E4M3 = 1,
+   AGX3_FP8_E5M2 = 2,
+};
+
+struct agx3_packfp8_desc {
+   uint16_t dest; /* 16-bit register index */
+   struct agx3_fltnorm_src src[2];
+   uint8_t format; /* enum agx3_fp8_format */
+   bool saturate;
+   uint16_t wait_mask; /* bit i waits scoreboard slot i + 1 */
+};
+
+bool agx3_packfp8_encode(enum agx_isa_encoding enc,
+                         const struct agx3_packfp8_desc *d,
+                         uint8_t out[AGX3_FLTNORM_MAX_LENGTH], uint8_t *len);
+
+struct agx3_unpackfp8_desc {
+   uint16_t dest; /* first register of the result */
+   bool dest_bf16; /* bfloat16 lanes instead of fp32 */
+   bool dest_hint;
+   uint16_t src; /* 16-bit register index */
+   bool src_kill; /* this is the last read of src */
+   uint8_t format; /* enum agx3_fp8_format */
+   uint16_t wait_mask; /* bit i waits scoreboard slot i + 1 */
+};
+
+bool agx3_unpackfp8_encode(enum agx_isa_encoding enc,
+                           const struct agx3_unpackfp8_desc *d,
+                           uint8_t out[AGX3_FLTNORM_MAX_LENGTH], uint8_t *len);
+
 #ifdef __cplusplus
 }
 #endif

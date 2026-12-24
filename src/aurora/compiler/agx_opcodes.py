@@ -426,6 +426,26 @@ op("fltnorm_agx3", _, dests = 1, srcs = 2, imms = [FORMAT], is_float = True,
 op("normflt_agx3", _, dests = 1, srcs = 1, imms = [FORMAT], is_float = True,
    agx3_mnemonic = "normflt")
 
+# AGX3C converts two floats to the two FP8 bytes of a 16-bit register, and
+# back, in one instruction. The first lane is the low byte. Packing rounds to
+# nearest even whatever the shader's rounding mode is. The satfn formats give
+# the largest value for finite numbers that are too large, but not for infinity.
+FP8_FORMAT = enum("fp8_format", {
+    0: 'e4m3',
+    1: 'e5m2',
+    2: 'e4m3_satfn',
+    3: 'e5m2_satfn',
+})
+
+op("packfp8_agx3", _, dests = 1, srcs = 2, imms = [FP8_FORMAT],
+   is_float = True, agx3_mnemonic = "packhfp8")
+
+# One 16-bit register of FP8 bytes in, two lanes out. 32-bit lanes are fp32,
+# 16-bit ones bfloat16, which holds every value of both FP8 formats. The source
+# is not a float: abs and neg would apply to the bytes.
+op("unpackfp8_agx3", _, dests = 1, srcs = 1, imms = [FP8_FORMAT],
+   agx3_mnemonic = "unpackhfp8")
+
 # Sources: sample mask, explicit coords (if present)
 op("ld_tile", (0x49, 8, _), dests = 1, srcs = 2,
         imms = [FORMAT, MASK, PIXEL_OFFSET, EXPLICIT_COORDS, COLOUR_TARGET], can_reorder = False,

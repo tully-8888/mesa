@@ -69,6 +69,7 @@ agx_opt_compact_constants(agx_context *ctx)
       const bool wide_float_op =
          agx3 && (I->op == AGX_OPCODE_FLTNORM_AGX3 ||
                   I->op == AGX_OPCODE_NORMFLT_AGX3 ||
+                  I->op == AGX_OPCODE_PACKFP8_AGX3 ||
                   I->op == AGX_OPCODE_PACK_RGB10A2_AGX3 ||
                   I->op == AGX_OPCODE_SINC_AGX3 ||
                   I->op == AGX_OPCODE_BITTEST_SELECT_AGX3 ||
@@ -186,6 +187,7 @@ mov_imm16_user_is_ineligible(const agx_instr *I)
    case AGX_OPCODE_DFDY:
    case AGX_OPCODE_LOG2:
    case AGX_OPCODE_FLTNORM_AGX3:
+   case AGX_OPCODE_PACKFP8_AGX3:
       return true;
    default:
       return false;

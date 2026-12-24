@@ -468,17 +468,20 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
       /* FLTNORM reads a half register for an 8-bit target. Keep the explicit
        * widening of a half in front of every other normalized pack: 16-bit
        * FLTNORM and RGB10A2 have only captured f32 sources, as has all of
-       * G18G, and only a register has a half form. */
+       * G18G, and only a register has a half form. An FP8 pack reads a half
+       * register for every format. */
       if (ctx->key &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           (ins->op == AGX_OPCODE_FLTNORM_AGX3 ||
+           ins->op == AGX_OPCODE_PACKFP8_AGX3 ||
            ins->op == AGX_OPCODE_PACK_RGB10A2_AGX3) &&
           src.size == AGX_SIZE_32 &&
           def->src[0].size == AGX_SIZE_16 &&
-          (ins->op != AGX_OPCODE_FLTNORM_AGX3 ||
+          (ins->op == AGX_OPCODE_PACK_RGB10A2_AGX3 ||
            agx_is_agx3d(&ctx->key->dev) ||
-           (ins->format != AGX_FORMAT_U8NORM &&
+           (ins->op == AGX_OPCODE_FLTNORM_AGX3 &&
+            ins->format != AGX_FORMAT_U8NORM &&
             ins->format != AGX_FORMAT_S8NORM) ||
            (def->src[0].type != AGX_INDEX_NORMAL &&
             def->src[0].type != AGX_INDEX_REGISTER)))
@@ -1155,8 +1158,10 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
          continue;
 
       /* Native AGX3 bf16 narrowing and fused arithmetic take plain 32-bit GPRs
-       * only; never inline raw integer immediates into them. */
-      if (I->op == AGX_OPCODE_F2BF_AGX3 ||
+       * only, and an FP8 unpack a 16-bit one; never inline raw integer
+       * immediates into them. */
+      if (I->op == AGX_OPCODE_UNPACKFP8_AGX3 ||
+          I->op == AGX_OPCODE_F2BF_AGX3 ||
           I->op == AGX_OPCODE_FADD_BF16_AGX3 ||
           I->op == AGX_OPCODE_FMUL_BF16_AGX3 ||
           I->op == AGX_OPCODE_FFMA_BF16_AGX3)
@@ -1548,6 +1553,10 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
     * f32-to-f16 or saturating move on every encoding. */
    if (I->op == AGX_OPCODE_PERSP_MUL_AGX3 ||
        I->op == AGX_OPCODE_PERSP_RCP_AGX3)
+      return false;
+
+   /* The result of an FP8 pack is two bytes, not a float. */
+   if (I->op == AGX_OPCODE_PACKFP8_AGX3)
       return false;
 
    /* We can fold f2f16 into 32-bit instructions, but we can't fold f2f32 into

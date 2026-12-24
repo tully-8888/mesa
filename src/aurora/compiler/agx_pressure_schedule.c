@@ -8960,6 +8960,8 @@ remat_chain_is_pure_alu(const agx_instr *I, bool uniforms_written)
    case AGX_OPCODE_CONVERT:
    case AGX_OPCODE_FLTNORM_AGX3:
    case AGX_OPCODE_NORMFLT_AGX3:
+   case AGX_OPCODE_PACKFP8_AGX3:
+   case AGX_OPCODE_UNPACKFP8_AGX3:
    case AGX_OPCODE_IADD:
    case AGX_OPCODE_IMAD:
    case AGX_OPCODE_ASR:

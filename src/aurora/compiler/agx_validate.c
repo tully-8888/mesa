@@ -294,8 +294,9 @@ agx_write_registers(const agx_context *ctx, const agx_instr *I, unsigned d)
        */
       return util_bitcount(I->mask) * MIN2(size, 2);
 
-   /* One packed 16-bit register in, one 32-bit float per lane out. */
+   /* One packed 16-bit register in, one float per lane out. */
    case AGX_OPCODE_NORMFLT_AGX3:
+   case AGX_OPCODE_UNPACKFP8_AGX3:
    case AGX_OPCODE_UNPACK_RGB10A2_AGX3:
       return agx_channels(I->dest[d]) * size;
 
