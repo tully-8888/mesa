@@ -975,7 +975,10 @@ test_merge_narrow_16bit_and_8bit_bounded_loads(void)
       CHECK(c.load_global_bounded == 0);
       CHECK(c.load_global == 1);
       CHECK(c.uadd_sat == 0);
-      CHECK(c.usub_sat == 1);
+      /* Words of bytes: test_merge_checks_bytes_in_words() */
+      const bool words = bits == 8;
+      if (!words)
+         CHECK(c.usub_sat == 1);
 
       unsigned load_bits = 0, load_comps = 0, uge_checks = 0;
       uint32_t seen_imms = 0;
@@ -1003,8 +1006,8 @@ test_merge_narrow_16bit_and_8bit_bounded_loads(void)
       }
       CHECK(load_bits == cases[ci].expect_load_bits);
       CHECK(load_comps == cases[ci].expect_load_comps);
-      CHECK(uge_checks == count);
-      CHECK(seen_imms == BITFIELD_MASK(count));
+      CHECK(uge_checks == (words ? 0 : count));
+      CHECK(seen_imms == (words ? 0 : BITFIELD_MASK(count)));
       ralloc_free(b.shader);
    }
 
@@ -1072,6 +1075,135 @@ test_merge_narrow_16bit_and_8bit_bounded_loads(void)
       CHECK(c.load_global == 0);
       CHECK(c.load_global_bounded == 2);
       ralloc_free(b.shader);
+   }
+}
+
+/* Bytes that are loaded as words are checked as words. Every byte must still
+ * be exactly what its own check returns: for offsets whose low bits are known
+ * or not, that saturate or are constant, and for bounds that cut any byte. */
+static void
+test_merge_checks_bytes_in_words(void)
+{
+   enum {
+      ALIGNED,
+      EVEN,
+      UNKNOWN,
+      ODD,
+      SATURATED,
+      SATURATED_ODD,
+      CONSTANT,
+      NUM_FORMS
+   };
+   const uint32_t inputs[] = {0,
+                              1,
+                              2,
+                              3,
+                              5,
+                              0x0ffffffe,
+                              0x0fffffff,
+                              0x3fffffff,
+                              UINT32_MAX - 17,
+                              UINT32_MAX - 8,
+                              UINT32_MAX - 3,
+                              UINT32_MAX - 1,
+                              UINT32_MAX};
+
+   for (int form = 0; form < NUM_FORMS; form++) {
+      for (unsigned count = 4; count <= 16; count += 4) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "merge_checks_words");
+         nir_def *base = make_input_u64(&b, 0);
+         nir_def *in = make_input_u32(&b, 8);
+         nir_def *size = make_input_u32(&b, 12);
+         const uint32_t shift = form == UNKNOWN ? 0 : form == EVEN ? 1 : 4;
+         const uint32_t add = form == ODD ? 1 : 0;
+         const uint32_t sat_k = form == SATURATED       ? 8
+                                : form == SATURATED_ODD ? 6
+                                                        : 0;
+         const uint32_t constant = 9;
+
+         nir_def *x = nir_iadd_imm(&b, nir_ishl_imm(&b, in, shift), add);
+         nir_def *bytes[16];
+         for (unsigned k = 0; k < count; k++) {
+            nir_def *off = form == CONSTANT ? nir_imm_int(&b, constant + k)
+                           : sat_k + k
+                              ? nir_uadd_sat(&b, x, nir_imm_int(&b, sat_k + k))
+                              : x;
+            bytes[k] = nir_load_global_bounded(
+               &b, 1, 8, base, off, size, .align_mul = 4, .align_offset = k & 3,
+               .access = ACCESS_CAN_REORDER);
+         }
+         for (unsigned k = 0; k < count; k++)
+            store_at(&b, 0x200000000ull + 4 * k, nir_u2u32(&b, bytes[k]));
+
+         bool merged = false;
+         NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+         CHECK(merged);
+         nir_validate_shader(b.shader, "merge_checks_words");
+         struct shader_counts c = count_ops(b.shader);
+         CHECK(c.load_global_bounded == 0);
+         CHECK(c.load_global == 1);
+
+         /* Nothing but the bound may be left to compute where the low bits of
+          * the offset are known. */
+         unsigned selects = 0, subs = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               const nir_op op = nir_instr_as_alu(instr)->op;
+               selects += op == nir_op_bcsel || op == nir_op_bounds_lt_agx;
+               subs += op == nir_op_isub;
+            }
+         }
+         CHECK(selects == count / 2);
+         CHECK(subs == (form == UNKNOWN || form == EVEN ? 1 : 0));
+
+         for (unsigned i = 0; i < ARRAY_SIZE(inputs); i++) {
+            for (unsigned s = 0; s < 60; s++) {
+               /* Up to 41 bytes, or up to 17 less than the most possible */
+               const uint32_t bound = s < 42 ? s : UINT32_MAX - (s - 42);
+               nir_shader *run = nir_shader_clone(NULL, b.shader);
+               nir_builder rb = nir_builder_at(
+                  nir_before_impl(nir_shader_get_entrypoint(run)));
+               nir_def_rewrite_uses(find_input_load(run, 8),
+                                    nir_imm_int(&rb, inputs[i]));
+               nir_def_rewrite_uses(find_input_load(run, 12),
+                                    nir_imm_int(&rb, bound));
+               nir_foreach_block(block, rb.impl) {
+                  nir_foreach_instr_safe(instr, block) {
+                     if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+                     if (load->intrinsic != nir_intrinsic_load_global)
+                        continue;
+                     nir_def *words = nir_imm_ivec4(&rb, 0x04030201, 0x08070605,
+                                                    0x0c0b0a09, 0x100f0e0d);
+                     nir_def_rewrite_uses(
+                        &load->def,
+                        nir_trim_vector(&rb, words, load->def.num_components));
+                  }
+               }
+               while (nir_opt_constant_folding(run) || nir_opt_copy_prop(run))
+                  ;
+
+               const uint64_t start =
+                  form == CONSTANT
+                     ? constant
+                     : (uint64_t)(uint32_t)((inputs[i] << shift) + add) + sat_k;
+               for (unsigned k = 0; k < count; k++) {
+                  const uint64_t off = MIN2(start + k, UINT32_MAX);
+                  nir_intrinsic_instr *store =
+                     find_store_at(run, 0x200000000ull + 4 * k);
+                  CHECK(store && nir_src_is_const(store->src[0]));
+                  CHECK(nir_src_as_uint(store->src[0]) ==
+                        (off + 1 <= bound ? k + 1 : 0));
+               }
+               ralloc_free(run);
+            }
+         }
+         ralloc_free(b.shader);
+      }
    }
 }
 
@@ -2957,6 +3089,7 @@ main(void)
    test_merge_const_offset_ssbo_immediates();
    test_merge_2d_index_record();
    test_merge_narrow_16bit_and_8bit_bounded_loads();
+   test_merge_checks_bytes_in_words();
    test_pre_lower_vectorize_preserves_robust_ssbo_granularity();
    test_cleanup_amul_ushr_mask();
    test_merge_unaligned_uadd_sat_same_base();

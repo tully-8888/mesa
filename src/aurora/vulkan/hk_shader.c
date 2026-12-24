@@ -3747,6 +3747,37 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
    return versioned;
 }
 
+/* bounds_check() of every byte of the 32-bit words `v` that start at offset
+ * `x`, of which the low bits `low` are known: three operations per word, where
+ * a select per byte takes four and leaves bytes to be packed again.
+ *
+ * The bound cuts one of the words at most. (bound - x) % 4 of its bytes are
+ * then inside: none if it ends where a word starts, so a word needs no limit
+ * but the previous one's to be zero outside of the bound. An `x` that has
+ * saturated is outside of every bound. */
+static nir_def *
+m5_bounds_check_words(nir_builder *b, nir_def *v, nir_def *x, nir_def *bound,
+                      struct m5_low_bits low)
+{
+   nir_def *left = low.bits >= 2 ? nir_iadd_imm(b, bound, -(low.value & 3))
+                                 : nir_isub(b, bound, x);
+   /* Shifts use the low five bits of the count: 8 * (left % 4) */
+   nir_def *inside = nir_iadd_imm(
+      b, nir_ishl(b, nir_imm_int(b, 1), nir_ishl_imm(b, left, 3)), -1);
+
+   nir_def *words[4], *any = bound;
+   assert(v->bit_size == 32 && v->num_components <= ARRAY_SIZE(words));
+   for (unsigned c = 0; c < v->num_components; c++) {
+      nir_def *all = nir_usub_sat(b, bound, nir_imm_int(b, 4 * c + 3));
+      nir_def *word = nir_channel(b, v, c);
+      word = nir_bcsel(b, nir_ult(b, x, all), word, nir_iand(b, word, inside));
+      words[c] = bounds_check_lt(b, word, x, any);
+      any = all;
+   }
+
+   return nir_vec(b, words, v->num_components);
+}
+
 /* Merge consecutive 8-, 16-, or 32-bit reads (up to 16 B) of one record (one
  * base, size, bit size and offset term) into a single vector load.
  *
@@ -3763,7 +3794,8 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
  * 32-bit X and size (including size == UINT32_MAX), sharing one
  * remaining-bytes computation across the merged elements instead of per-element
  * uadd_sat. When subsequent units in the same record stay within 255 bytes of
- * x_min without wrapping, they reuse usub_sat(size, x_min) too.
+ * x_min without wrapping, they reuse usub_sat(size, x_min) too. Bytes that are
+ * loaded as words are checked as words (m5_bounds_check_words).
  *
  * Robust 32-bit uniform buffer reads at constant offsets reach this pass as
  * single words too: the vectorizer cannot prove that their offsets do not wrap.
@@ -4176,12 +4208,20 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                   nir_def *v = g16_emit_global_load(&b, constant, load_comps,
                                                     load_bits, addr, align_mul,
                                                     align_offset, access);
+                  const bool check_words =
+                     r[i].bound && bit_size == 8 && load_bits == 32;
+                  if (check_words) {
+                     struct m5_low_bits low =
+                        m5_offset_low_bits(r[i].unsat_base, 12);
+                     low.value += r[i].offset.constant - r[i].unsat_const;
+                     v = m5_bounds_check_words(&b, v, x, r[i].bound, low);
+                  }
                   nir_def *elems[16];
                   g16_unpack_elements(&b, v, load_bits, bit_size, unpack_count, elems);
 
                   nir_def *rem = NULL;
                   uint32_t rem_base = 0;
-                  if (r[i].bound && !is_const) {
+                  if (r[i].bound && !is_const && !check_words) {
                      if (w >= 0 && wins[w].rem) {
                         rem = wins[w].rem;
                         rem_base =
@@ -4198,7 +4238,7 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                         val = bounds_check(
                            &b, val, nir_imm_int(&b, rem_base + byte_off + elem_B),
                            rem);
-                     } else if (r[i].bound) {
+                     } else if (r[i].bound && !check_words) {
                         val = bounds_check(
                            &b, val,
                            nir_imm_int(&b, r[i + j].offset.constant + elem_B),
