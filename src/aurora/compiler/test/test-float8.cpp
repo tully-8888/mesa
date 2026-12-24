@@ -30,11 +30,18 @@ extern "C" {
 
 namespace {
 
+/* With rtz32 the shader requests RoundingModeRTZ(32), and the f32 RTZ lowering
+ * the compiler runs after agx_nir_lower_float8 is applied too. */
 static uint32_t
-eval_fp8_unop(nir_op op, uint32_t input, unsigned src_bits, unsigned dst_bits)
+eval_fp8_unop(nir_op op, uint32_t input, unsigned src_bits, unsigned dst_bits,
+              bool rtz32 = false)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "float8_eval");
+   if (rtz32) {
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32;
+   }
    nir_def *src = nir_imm_intN_t(&b, input, src_bits);
    nir_def *res = nir_build_alu1(&b, op, src);
    nir_variable *out = nir_variable_create(
@@ -44,6 +51,10 @@ eval_fp8_unop(nir_op op, uint32_t input, unsigned src_bits, unsigned dst_bits)
 
    EXPECT_TRUE(agx_nir_lower_float8(b.shader));
    nir_validate_shader(b.shader, "after agx_nir_lower_float8");
+   /* Must not optimize away what the lowering does about NaNs. */
+   nir_opt_algebraic(b.shader);
+   if (rtz32)
+      agx_nir_lower_fp32_rtz(b.shader);
    nir_opt_constant_folding(b.shader);
    nir_opt_dce(b.shader);
 
@@ -279,6 +290,46 @@ TEST(AGXFloat8, FloatToE4M3RoundTripAndBorders)
          EXPECT_TRUE(is_e4m3_nan(got_sat)) << "sat " << std::hex << bits;
       else
          EXPECT_EQ(got_sat, exp_sat) << "sat " << std::hex << bits;
+   }
+   glsl_type_singleton_decref();
+}
+
+/* Rounding changes its mind at the E4M3 values and half way between them. */
+TEST(AGXFloat8, FloatToE4M3Rounds)
+{
+   glsl_type_singleton_init_or_ref();
+   std::vector<uint32_t> inputs = {1, 0x7fffff, 0x800000, 0x7f7fffff};
+   for (unsigned i = 0; i < 0x7f; ++i) {
+      const float value = _mesa_e4m3fn_to_float(i);
+      const float next = i == 0x7e ? 480.0f : _mesa_e4m3fn_to_float(i + 1);
+      for (float at : {value, (value + next) / 2}) {
+         for (uint32_t bits : {fui(at) - 1, fui(at), fui(at) + 1})
+            inputs.push_back(bits & 0x7fffffff);
+      }
+   }
+   for (uint32_t bits : {0x43f00000u, 0x44000000u, 0x7f800000u, 0x7f800001u})
+      inputs.push_back(bits);
+
+   const nir_op ops[] = {nir_op_f2e4m3fn, nir_op_f2e4m3fn_sat,
+                         nir_op_f2e4m3fn_satfn};
+   for (nir_op op : ops) {
+      for (bool rtz32 : {false, true}) {
+         for (uint32_t input : inputs) {
+            for (uint32_t bits : {input, input | 0x80000000u}) {
+               const unsigned got = eval_fp8_unop(op, bits, 32, 8, rtz32);
+               unsigned exp = op == nir_op_f2e4m3fn
+                                 ? _mesa_float_to_e4m3fn(uif(bits))
+                                 : _mesa_float_to_e4m3fn_sat(uif(bits));
+               if (op == nir_op_f2e4m3fn_satfn && input == 0x7f800000u)
+                  exp |= 0x7f;
+               /* The sign of a NaN does not matter. */
+               const unsigned mask = is_e4m3_nan(exp) ? 0x7f : 0xff;
+               EXPECT_EQ(got & mask, exp & mask)
+                  << nir_op_infos[op].name << " rtz32=" << rtz32 << std::hex
+                  << " " << bits;
+            }
+         }
+      }
    }
    glsl_type_singleton_decref();
 }

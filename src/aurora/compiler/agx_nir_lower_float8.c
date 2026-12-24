@@ -16,6 +16,8 @@
  * Uses integer bit manipulation for float->fp8 (and for normal/NaN/Inf
  * fp8->float, with an exact normal-range power-of-two multiply for fp8
  * subnormals), so results are independent of shader denorm or rounding modes.
+ * An f32 addition rounds float->e4m3fn instead unless the shader wants f32
+ * operations to truncate; denorms do not matter to it.
  */
 
 static nir_def *
@@ -116,6 +118,43 @@ lower_f2e4m3fn_scalar(nir_builder *b, nir_def *x, bool sat, bool satfn)
    }
 
    return nir_u2u8(b, nir_ior(b, sign, mag));
+}
+
+/* The same with the rounding done by an f32 addition, which has to round to
+ * nearest even. With 2^e <= a < 2^(e+1), E4M3 values around a are 2^(e-3)
+ * apart, or 2^-9 below the smallest normal value 2^-6. So are f32 values around
+ * 2^(e+20), or 2^14. Adding that to a leaves the rounded a in the low mantissa
+ * bits of the sum, in units of that distance: 8 to 16, or 0 to 8.
+ */
+static nir_def *
+lower_f2e4m3fn_rte_scalar(nir_builder *b, nir_def *x, bool sat, bool satfn)
+{
+   const unsigned save = b->fp_math_ctrl;
+
+   /* A NaN has to fail this. 464 is half way from 448 to what would follow it,
+    * and rounds to 448.
+    */
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+   nir_def *abs = nir_fabs(b, x);
+   nir_def *has_value = sat     ? nir_feq(b, x, x)
+                        : satfn ? nir_flt_imm(b, abs, INFINITY)
+                                : nir_fle_imm(b, abs, 464.0f);
+
+   /* An integer minimum, as infinity has to become 448. */
+   b->fp_math_ctrl = nir_fp_exact;
+   nir_def *a = sat || satfn ? nir_umin(b, abs, nir_imm_float(b, 448.0f)) : abs;
+   nir_def *exp =
+      nir_umax(b, nir_iand_imm(b, a, 0x7f800000), nir_imm_float(b, 0x1p-6f));
+   nir_def *sum = nir_ffma(b, exp, nir_imm_float(b, 0x1p20f), a);
+   b->fp_math_ctrl = save;
+
+   /* The exponent field of 2^14 is 141. Bits above the low 8 are garbage. */
+   nir_def *mag =
+      nir_iadd_imm(b, nir_iadd(b, sum, nir_ushr_imm(b, sum, 20)), -141 * 8);
+
+   mag = nir_bcsel(b, has_value, mag, nir_imm_int(b, 0x7f));
+   return nir_u2u8(
+      b, nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_ior_imm(b, mag, 0x80), mag));
 }
 
 static nir_def *
@@ -616,6 +655,11 @@ lower_float8_op(nir_builder *b, nir_instr *instr, void *data)
    nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
    unsigned n = alu->def.num_components;
    nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   nir_def *(*lower_f2e4m3fn)(nir_builder *, nir_def *, bool, bool) =
+      nir_is_rounding_mode_rtz(b->shader->info.float_controls_execution_mode,
+                               32)
+         ? lower_f2e4m3fn_scalar
+         : lower_f2e4m3fn_rte_scalar;
 
    for (unsigned c = 0; c < n; ++c) {
       nir_def *sc = nir_channel(b, src, c);
@@ -627,13 +671,13 @@ lower_float8_op(nir_builder *b, nir_instr *instr, void *data)
          comps[c] = lower_e5m22f_scalar(b, sc);
          break;
       case nir_op_f2e4m3fn:
-         comps[c] = lower_f2e4m3fn_scalar(b, sc, false, false);
+         comps[c] = lower_f2e4m3fn(b, sc, false, false);
          break;
       case nir_op_f2e4m3fn_sat:
-         comps[c] = lower_f2e4m3fn_scalar(b, sc, true, false);
+         comps[c] = lower_f2e4m3fn(b, sc, true, false);
          break;
       case nir_op_f2e4m3fn_satfn:
-         comps[c] = lower_f2e4m3fn_scalar(b, sc, false, true);
+         comps[c] = lower_f2e4m3fn(b, sc, false, true);
          break;
       case nir_op_f2e5m2:
          comps[c] = lower_f2e5m2_scalar(b, sc, false);
