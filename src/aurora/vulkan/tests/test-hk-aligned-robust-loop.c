@@ -298,6 +298,8 @@ run_soft_fault_escaping_nested_and_distributed(void)
    nir_def *zero = nir_imm_int(&b, 0);
    nir_def *out_ptr = nir_imm_int64(&b, 0x200000000ULL);
    nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_variable *last =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "last");
 
    /* Nested inside an outer uniform if, with an escaping accumulator and
     * distributed amul(ior(ishl(ib, 4), word_idx), 4) addressing. */
@@ -313,6 +315,7 @@ run_soft_fault_escaping_nested_and_distributed(void)
    nir_phi_instr_add_src(acc_phi, preheader, zero);
    nir_def *iv = &iv_phi->def;
    nir_def *acc = &acc_phi->def;
+   nir_deref_instr *last_ref = nir_build_deref_var(&b, last);
 
    nir_push_if(&b, nir_uge(&b, iv, nir_imm_int(&b, 8)));
    nir_jump(&b, nir_jump_break);
@@ -329,6 +332,8 @@ run_soft_fault_escaping_nested_and_distributed(void)
       sum = nir_iadd(&b, sum, v);
    }
 
+   nir_store_deref(&b, last_ref, sum, 1);
+
    nir_def *iv_next = nir_iadd_imm(&b, iv, 1);
    nir_block *latch = nir_cursor_current_block(b.cursor);
    nir_phi_instr_add_src(iv_phi, latch, iv_next);
@@ -338,8 +343,11 @@ run_soft_fault_escaping_nested_and_distributed(void)
    nir_builder_instr_insert(&b, &acc_phi->instr);
    nir_pop_loop(&b, loop);
 
-   /* Escaping use of acc outside the loop. */
+   /* Escaping use of acc outside the loop, and of the loop's reference to a
+    * variable: the first needs a phi, the second must not get one. */
    nir_store_global(&b, acc, out_ptr, .align_mul = 4);
+   nir_store_global(&b, nir_load_deref(&b, last_ref),
+                    nir_iadd_imm(&b, out_ptr, 4), .align_mul = 4);
    nir_pop_if(&b, NULL);
 
    nir_validate_shader(b.shader, "before soft_fault_escaping_nested");

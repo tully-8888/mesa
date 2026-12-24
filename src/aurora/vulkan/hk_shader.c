@@ -8419,6 +8419,12 @@ static bool
 g16_collect_escaping_def_cb(nir_def *def, void *state)
 {
    struct g16_escape_collect *ec = state;
+
+   /* No phi can choose between variable references. The pass makes them again
+    * where they are used. */
+   if (nir_def_is_deref(def))
+      return true;
+
    nir_foreach_use_including_if(use, def) {
       nir_block *use_block = nir_src_is_if(use)
          ? nir_cf_node_as_block(nir_cf_node_prev(&nir_src_use_if(use)->cf_node))
@@ -8958,6 +8964,11 @@ g16_version_aligned_robust_loops(
    util_dynarray_fini(&loops);
    _mesa_set_destroy(skip_loops, NULL);
    _mesa_hash_table_destroy(ranges, NULL);
+
+   /* A variable reference in one version of a loop is no longer valid behind
+    * the loop. */
+   if (progress)
+      nir_rematerialize_derefs_in_use_blocks_impl(impl);
    return nir_progress(progress, impl, nir_metadata_none);
 }
 
