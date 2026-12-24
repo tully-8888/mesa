@@ -419,14 +419,18 @@ make_per_elem_fn(nir_shader *nir, enum glsl_base_type elem)
    return fn;
 }
 
+/* The matrix passes in the driver's order. tiled16: the chip has no 16x16 GEMM
+ * and makes 16x16 matrices of 8x8 tiles.
+ */
 static bool
-compile_g18g_cmat2(nir_shader *nir, const char *name,
-                   enum agx3_mnemonic check_mn, unsigned min_mn_count)
+lower_cmat2(nir_shader *nir, const char *name, bool tiled16, unsigned *sg_m,
+            unsigned *sg_n)
 {
-   unsigned wg_sg_m = 1, wg_sg_n = 1;
+   *sg_m = *sg_n = 1;
    bool split = false, pairing = true;
-   NIR_PASS(split, nir, agx_nir_lower_cmat_dimensions, &wg_sg_m, &wg_sg_n, &pairing, false);
-   if (pairing) {
+   NIR_PASS(split, nir, agx_nir_lower_cmat_dimensions, sg_m, sg_n, &pairing,
+            !tiled16);
+   if (tiled16 && pairing) {
       fprintf(stderr, "%s: tiled16 flexible lowering must not enable pairing\n",
               name);
       return false;
@@ -437,30 +441,48 @@ compile_g18g_cmat2(nir_shader *nir, const char *name,
       NIR_PASS(_, nir, nir_remove_dead_variables,
                nir_var_function_temp | nir_var_shader_temp, NULL);
    }
-   NIR_PASS(_, nir, agx_nir_lower_cmat_tensor, pairing, wg_sg_m, wg_sg_n, true);
-   NIR_PASS(_, nir, agx_nir_lower_cmat_calls, true);
+   NIR_PASS(_, nir, agx_nir_lower_cmat_tensor, pairing, *sg_m, *sg_n, tiled16);
+   NIR_PASS(_, nir, agx_nir_lower_cmat_calls, tiled16);
    if (!agx_nir_cmat_supported(nir)) {
       fprintf(stderr, "%s: unsupported cooperative matrix left after cmat2 lowering\n",
               name);
       return false;
    }
-   bool ok = agx_nir_lower_cmat(nir, true, false, false, false);
-   nir_validate_shader(nir, "after tiled16 cmat2 lowering");
-   if (!ok) {
+   bool ok = agx_nir_lower_cmat(nir, true, false, !tiled16, false);
+   nir_validate_shader(nir, "after cmat2 lowering");
+   if (!ok)
       fprintf(stderr, "%s: agx_nir_lower_cmat did not run\n", name);
-      return false;
-   }
+   return ok;
+}
 
+static bool
+compile_cmat2(nir_shader *nir, enum agx_chip chip, struct agx_shader_part *part)
+{
    NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
-   agx_preprocess_nir(nir);
+   if (agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3C)
+      agx_preprocess_nir_m5_chip(nir, chip);
+   else
+      agx_preprocess_nir(nir);
 
    struct agx_shader_key key = {0};
-   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   agx_device_key_set_target(&key.dev, chip);
    key.no_preamble = true;
-   struct agx_shader_part part = {0};
-   ok = agx_compile_shader_nir(nir, &key, &part) && part.binary;
+   *part = (struct agx_shader_part){0};
+   return agx_compile_shader_nir(nir, &key, part) && part->binary;
+}
+
+static bool
+compile_g18g_cmat2(nir_shader *nir, const char *name,
+                   enum agx3_mnemonic check_mn, unsigned min_mn_count)
+{
+   unsigned sg_m, sg_n;
+   if (!lower_cmat2(nir, name, true, &sg_m, &sg_n))
+      return false;
+
+   struct agx_shader_part part;
+   bool ok = compile_cmat2(nir, AGX_CHIP_G18G, &part);
    if (ok && min_mn_count > 0) {
       unsigned mm = count_matmad8(&part, true, check_mn);
       if (mm < min_mn_count) {
@@ -576,10 +598,8 @@ run_cmat2_per_elem_and_row_reduce(void)
    return ok;
 }
 
-static bool
-run_cmat2_workgroup_muladd(unsigned threads, unsigned n, unsigned k,
-                           enum glsl_base_type a, enum glsl_base_type b_type,
-                           const char *name)
+static nir_builder
+workgroup_builder(unsigned threads, const char *name)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "%s", name);
@@ -587,45 +607,231 @@ run_cmat2_workgroup_muladd(unsigned threads, unsigned n, unsigned k,
    b.shader->info.workgroup_size[0] = threads;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
+   return b;
+}
 
+/* The element types of a product D = A B + C, where D has the type of C.
+ * Integer types give the signedness too.
+ */
+struct product {
+   enum glsl_base_type a, b, c;
+   bool saturate;
+};
+
+/* D = A B + C of workgroup matrices from and to memory, all row-major */
+static void
+build_workgroup_muladd(nir_builder *b, unsigned m, unsigned n, unsigned k,
+                       const struct product *p, unsigned offset)
+{
+   const struct glsl_type *acc =
+      cmat_type(m, n, p->c, SCOPE_WORKGROUP, GLSL_CMAT_USE_ACCUMULATOR);
    nir_deref_instr *da = nir_build_deref_var(
-      &b, nir_local_variable_create(
-             b.impl, cmat_type(32, k, a, SCOPE_WORKGROUP,
-                               GLSL_CMAT_USE_A),
-             "a"));
+      b, nir_local_variable_create(
+            b->impl, cmat_type(m, k, p->a, SCOPE_WORKGROUP, GLSL_CMAT_USE_A),
+            "a"));
    nir_deref_instr *db = nir_build_deref_var(
-      &b, nir_local_variable_create(
-             b.impl, cmat_type(k, n, b_type, SCOPE_WORKGROUP,
-                               GLSL_CMAT_USE_B),
-             "b"));
-   nir_deref_instr *dc = nir_build_deref_var(
-      &b, nir_local_variable_create(
-             b.impl, cmat_type(32, n, GLSL_TYPE_FLOAT, SCOPE_WORKGROUP,
-                               GLSL_CMAT_USE_ACCUMULATOR),
-             "c"));
-   nir_deref_instr *dd = nir_build_deref_var(
-      &b, nir_local_variable_create(
-             b.impl, cmat_type(32, n, GLSL_TYPE_FLOAT, SCOPE_WORKGROUP,
-                               GLSL_CMAT_USE_ACCUMULATOR),
-             "d"));
+      b, nir_local_variable_create(
+            b->impl, cmat_type(k, n, p->b, SCOPE_WORKGROUP, GLSL_CMAT_USE_B),
+            "b"));
+   nir_deref_instr *dc =
+      nir_build_deref_var(b, nir_local_variable_create(b->impl, acc, "c"));
+   nir_deref_instr *dd =
+      nir_build_deref_var(b, nir_local_variable_create(b->impl, acc, "d"));
 
-   nir_def *addr = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
-   nir_def *stride = nir_imm_int(&b, n);
-   nir_cmat_load(&b, &da->def, &global_ptr(&b, addr, 0, a)->def,
-                 nir_imm_int(&b, k), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
-   nir_cmat_load(&b, &db->def, &global_ptr(&b, addr, 4096, b_type)->def,
+   nir_def *addr = nir_iadd_imm(
+      b, nir_pack_64_2x32(b, nir_load_preamble(b, 2, 32)), offset);
+   nir_def *stride = nir_imm_int(b, n);
+   nir_cmat_load(b, &da->def, &global_ptr(b, addr, 0, p->a)->def,
+                 nir_imm_int(b, k), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_load(b, &db->def, &global_ptr(b, addr, 4096, p->b)->def,
                  stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
-   nir_cmat_load(&b, &dc->def, &global_ptr(&b, addr, 8192, GLSL_TYPE_FLOAT)->def,
+   nir_cmat_load(b, &dc->def, &global_ptr(b, addr, 8192, p->c)->def,
                  stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
-   nir_cmat_muladd(&b, &dd->def, &da->def, &db->def, &dc->def);
-   nir_cmat_store(&b, &global_ptr(&b, addr, 16384, GLSL_TYPE_FLOAT)->def,
-                  &dd->def, stride,
+   nir_cmat_muladd(
+      b, &dd->def, &da->def, &db->def, &dc->def, .saturate = p->saturate,
+      .cmat_signed_mask =
+         (p->a == GLSL_TYPE_INT8 ? NIR_CMAT_A_SIGNED : 0) |
+         (p->b == GLSL_TYPE_INT8 ? NIR_CMAT_B_SIGNED : 0) |
+         (p->c == GLSL_TYPE_INT ? NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED : 0));
+   nir_cmat_store(b, &global_ptr(b, addr, 16384, p->c)->def, &dd->def, stride,
                   .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+}
+
+static bool
+run_cmat2_workgroup_muladd(unsigned threads, unsigned n, unsigned k,
+                           enum glsl_base_type a, enum glsl_base_type b_type,
+                           const char *name)
+{
+   nir_builder b = workgroup_builder(threads, name);
+   const struct product p = {a, b_type, GLSL_TYPE_FLOAT};
+   build_workgroup_muladd(&b, 32, n, k, &p, 0);
 
    /* Each subgroup computes its share of the product in 8x8x8 tiles. */
    unsigned count = (32 / 8) * (n / 8) * (k / 8) / (threads / 32);
    bool ok = compile_g18g_cmat2(b.shader, name, AGX3_MN_f32matmad8x8, count);
    ralloc_free(b.shader);
+   return ok;
+}
+
+/* The integer products the driver offers */
+static const struct product int8_products[] = {
+   {GLSL_TYPE_INT8, GLSL_TYPE_INT8, GLSL_TYPE_INT, false},
+   {GLSL_TYPE_INT8, GLSL_TYPE_INT8, GLSL_TYPE_INT, true},
+   {GLSL_TYPE_UINT8, GLSL_TYPE_UINT8, GLSL_TYPE_UINT, false},
+   {GLSL_TYPE_UINT8, GLSL_TYPE_UINT8, GLSL_TYPE_INT, false},
+   {GLSL_TYPE_UINT8, GLSL_TYPE_UINT8, GLSL_TYPE_INT, true},
+   {GLSL_TYPE_INT8, GLSL_TYPE_UINT8, GLSL_TYPE_INT, false},
+   {GLSL_TYPE_INT8, GLSL_TYPE_UINT8, GLSL_TYPE_INT, true},
+   {GLSL_TYPE_UINT8, GLSL_TYPE_INT8, GLSL_TYPE_INT, false},
+   {GLSL_TYPE_UINT8, GLSL_TYPE_INT8, GLSL_TYPE_INT, true},
+};
+
+/* What each subgroup executes for the products of a lowered shader */
+struct product_count {
+   unsigned gemm, gemm_saturating, mma8, saturating_adds;
+};
+
+static struct product_count
+count_products(nir_shader *nir, const struct product *p)
+{
+   struct product_count count = {0};
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu) {
+               if (nir_instr_as_alu(instr)->op == nir_op_iadd_sat)
+                  count.saturating_adds++;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_cmat_muladd_agx)
+               continue;
+            if (intr->def.num_components == 2) {
+               count.mma8++;
+               continue;
+            }
+            const nir_alu_type a = nir_intrinsic_src_type(intr);
+            const nir_alu_type b = nir_intrinsic_src_type2(intr);
+            if (intr->def.num_components == 8 && intr->def.bit_size == 32 &&
+                a == (p->a == GLSL_TYPE_INT8 ? nir_type_int8 : nir_type_uint8) &&
+                b == (p->b == GLSL_TYPE_INT8 ? nir_type_int8 : nir_type_uint8)) {
+               count.gemm++;
+               count.gemm_saturating += nir_intrinsic_saturate(intr) & 1;
+            }
+         }
+      }
+   }
+   return count;
+}
+
+static unsigned
+count_agx3c(const struct agx_shader_part *part, enum agx3_mnemonic mn)
+{
+   const uint8_t *bin = (const uint8_t *)part->binary;
+   uint64_t f[AGX3_MAX_FIELDS];
+   unsigned matches = 0;
+   for (unsigned off = 0; off + 2 <= part->info.binary_size;) {
+      const signed len =
+         agx3c_instr_length(bin + off, part->info.binary_size - off, NULL);
+      if (len <= 0)
+         break;
+      matches += agx3_decode(&agx3c_table, bin + off, (unsigned)len, mn, f) >= 0;
+      off += (unsigned)len;
+   }
+   return matches;
+}
+
+/* An integer product at the workgroup shape the driver offers for wg
+ * invocations. Every subgroup must get one 16x16 tile of the accumulator, and
+ * one 16x16x16 GEMM for each 16 of K. The result saturates once: in the GEMM
+ * if there is one, else in an addition after them.
+ */
+static bool
+check_workgroup_int8(unsigned wg, unsigned k, const struct product *p)
+{
+   const unsigned m = wg / 4, n = 32, gemms = k / 16;
+   nir_builder b = workgroup_builder(wg, "workgroup integer product");
+   build_workgroup_muladd(&b, m, n, k, p, 0);
+
+   unsigned sg_m, sg_n, native = 0;
+   bool ok = lower_cmat2(b.shader, "workgroup integer product", false, &sg_m,
+                         &sg_n);
+   struct product_count count = {0};
+   if (ok) {
+      count = count_products(b.shader, p);
+      const bool once = p->saturate && gemms == 1;
+      ok = sg_m == m / 16 && sg_n == n / 16 && count.gemm == gemms &&
+           count.gemm_saturating == once && !count.mma8 &&
+           count.saturating_adds == (p->saturate && !once);
+      struct agx_shader_part part;
+      if (compile_cmat2(b.shader, AGX_CHIP_G17S, &part))
+         native = count_agx3c(&part, AGX3_MN_iGeMM16x16x16);
+      free(part.binary);
+      ok &= native == gemms;
+   }
+   if (!ok)
+      fprintf(stderr, "%ux%ux%u at %u threads, types %u %u %u sat=%d: grid %ux%u, "
+              "%u GEMMs (%u saturate), %u matmads, %u adds, %u in the binary\n",
+              m, n, k, wg, p->a, p->b, p->c, p->saturate, sg_m, sg_n,
+              count.gemm, count.gemm_saturating, count.mma8,
+              count.saturating_adds, native);
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* The smallest FP16 workgroup product leaves each subgroup only 8x8 tiles. An
+ * integer product in the same shader then takes them too, in FP32, which holds
+ * its elements exactly.
+ */
+static bool
+check_workgroup_int8_beside_f16(unsigned wg, unsigned k, const struct product *p)
+{
+   const unsigned m = wg / 4, n = 32;
+   const struct product f16 = {GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT};
+   nir_builder b = workgroup_builder(wg, "integer and FP16 products");
+   build_workgroup_muladd(&b, m, n, k, p, 0);
+   build_workgroup_muladd(&b, 32, wg / 8, 16, &f16, 32768);
+
+   unsigned sg_m, sg_n, native = 0;
+   bool ok = lower_cmat2(b.shader, "integer and FP16 products", false, &sg_m,
+                         &sg_n);
+   struct product_count count = {0};
+   /* 16x16xK in 8x8x8 pieces, and the FP16 product's 16x8x16 */
+   const unsigned mma8 = 4 * (k / 8) + 4;
+   if (ok) {
+      count = count_products(b.shader, p);
+      ok = !count.gemm && count.mma8 == mma8 &&
+           count.saturating_adds == (p->saturate ? 4 : 0);
+      struct agx_shader_part part;
+      if (compile_cmat2(b.shader, AGX_CHIP_G17S, &part))
+         native = count_agx3c(&part, AGX3_MN_f32matmad8x8);
+      free(part.binary);
+      ok &= native == mma8;
+   }
+   if (!ok)
+      fprintf(stderr, "%ux%ux%u beside FP16 at %u threads, types %u %u %u sat=%d: "
+              "grid %ux%u, %u GEMMs, %u matmads, %u adds, %u in the binary\n",
+              m, n, k, wg, p->a, p->b, p->c, p->saturate, sg_m, sg_n,
+              count.gemm, count.mma8, count.saturating_adds, native);
+   ralloc_free(b.shader);
+   return ok;
+}
+
+static bool
+check_workgroup_integers(void)
+{
+   bool ok = true;
+   for (unsigned wg = 128; wg <= 256; wg *= 2) {
+      for (unsigned i = 0; i < ARRAY_SIZE(int8_products); ++i) {
+         for (unsigned k = 16; k <= 64; k += k) {
+            ok &= check_workgroup_int8(wg, k, &int8_products[i]);
+            ok &= check_workgroup_int8_beside_f16(wg, k, &int8_products[i]);
+         }
+      }
+   }
+   printf("%s workgroup integer products\n", ok ? "PASS" : "FAIL");
    return ok;
 }
 
@@ -831,6 +1037,10 @@ check_workgroup_scratch(void)
       ok &= check_exchange(wg, 96, 64, GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_B, false, 8192, 2);
       ok &= check_exchange(wg, 128, 64, GLSL_TYPE_FLOAT, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_B, true, 8192, 2);
       ok &= check_exchange(wg, 256, 256, GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_B, true, 8192, 16);
+      /* Integer results become the operands of the next product. */
+      ok &= check_exchange(wg, 32, 32, GLSL_TYPE_INT, GLSL_TYPE_INT8, GLSL_CMAT_USE_B, false, 1024, 1);
+      ok &= check_exchange(wg, 64, 32, GLSL_TYPE_INT, GLSL_TYPE_UINT8, GLSL_CMAT_USE_A, false, 2048, 1);
+      ok &= check_exchange(wg, 256, 256, GLSL_TYPE_INT, GLSL_TYPE_INT8, GLSL_CMAT_USE_B, false, 8192, 8);
    }
    /* Above the advertised limit every subgroup holds one native tile, so
     * flexible lowering has nothing to split. The exchange must still be
@@ -1209,6 +1419,7 @@ main(void)
       pass &= run_cmat2_workgroup_muladd(wg, n, 16, GLSL_TYPE_FLOAT_E5M2,
                                          GLSL_TYPE_FLOAT_E4M3FN, "cmat2 e5m2 x e4m3");
    }
+   pass &= check_workgroup_integers();
    pass &= check_workgroup_scratch();
    const nir_cmat_reduce all = NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN;
    for (unsigned t = 0; t < 2; ++t) {
