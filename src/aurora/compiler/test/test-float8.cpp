@@ -1266,52 +1266,69 @@ TEST(AGXFloat8, CmatLoweringValidates)
       {8, GLSL_TYPE_FLOAT_E4M3FN, GLSL_TYPE_FLOAT_E4M3FN, GLSL_TYPE_FLOAT_E4M3FN},
    };
 
-   for (const auto &tc : cases) {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_fp8_test");
-      b.shader->info.cs.has_cooperative_matrix = true;
-      b.shader->info.workgroup_size[0] = 32;
-      b.shader->info.workgroup_size[1] = 1;
-      b.shader->info.workgroup_size[2] = 1;
+   /* AGX3C multiplies FP8 as bfloat16, which its instruction widens to, and
+    * every other generation as fp16. */
+   for (bool gemm16 : {true, false}) {
+      for (const auto &tc : cases) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_fp8_test");
+         b.shader->info.cs.has_cooperative_matrix = true;
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
 
-      nir_variable *va = nir_local_variable_create(b.impl, make_cmat(tc.size, tc.a, GLSL_CMAT_USE_A), "a");
-      nir_variable *vb = nir_local_variable_create(b.impl, make_cmat(tc.size, tc.b, GLSL_CMAT_USE_B), "b");
-      nir_variable *vc = nir_local_variable_create(b.impl, make_cmat(tc.size, tc.c, GLSL_CMAT_USE_ACCUMULATOR), "c");
-      nir_variable *vd = nir_local_variable_create(b.impl, make_cmat(tc.size, tc.c, GLSL_CMAT_USE_ACCUMULATOR), "d");
-      nir_deref_instr *da = nir_build_deref_var(&b, va);
-      nir_deref_instr *db = nir_build_deref_var(&b, vb);
-      nir_deref_instr *dc = nir_build_deref_var(&b, vc);
-      nir_deref_instr *dd = nir_build_deref_var(&b, vd);
+         nir_variable *va = nir_local_variable_create(
+            b.impl, make_cmat(tc.size, tc.a, GLSL_CMAT_USE_A), "a");
+         nir_variable *vb = nir_local_variable_create(
+            b.impl, make_cmat(tc.size, tc.b, GLSL_CMAT_USE_B), "b");
+         nir_variable *vc = nir_local_variable_create(
+            b.impl, make_cmat(tc.size, tc.c, GLSL_CMAT_USE_ACCUMULATOR), "c");
+         nir_variable *vd = nir_local_variable_create(
+            b.impl, make_cmat(tc.size, tc.c, GLSL_CMAT_USE_ACCUMULATOR), "d");
+         nir_deref_instr *da = nir_build_deref_var(&b, va);
+         nir_deref_instr *db = nir_build_deref_var(&b, vb);
+         nir_deref_instr *dc = nir_build_deref_var(&b, vc);
+         nir_deref_instr *dd = nir_build_deref_var(&b, vd);
 
-      nir_cmat_construct(&b, &da->def, nir_imm_intN_t(&b, 0x38, 8));
-      nir_cmat_construct(&b, &db->def, nir_imm_intN_t(&b, 0x38, 8));
-      nir_cmat_construct(&b, &dc->def,
-                         tc.c == GLSL_TYPE_FLOAT ? nir_imm_float(&b, 0.0f)
-                                                 : nir_imm_intN_t(&b, 0, 8));
-      nir_cmat_muladd(&b, &dd->def, &da->def, &db->def, &dc->def);
-      nir_cmat_convert(&b, &da->def, &dd->def, .saturate = true);
+         nir_cmat_construct(&b, &da->def, nir_imm_intN_t(&b, 0x38, 8));
+         nir_cmat_construct(&b, &db->def, nir_imm_intN_t(&b, 0x38, 8));
+         nir_cmat_construct(&b, &dc->def,
+                            tc.c == GLSL_TYPE_FLOAT ? nir_imm_float(&b, 0.0f)
+                                                    : nir_imm_intN_t(&b, 0, 8));
+         nir_cmat_muladd(&b, &dd->def, &da->def, &db->def, &dc->def);
+         nir_cmat_convert(&b, &da->def, &dd->def, .saturate = true);
 
-      ASSERT_TRUE(agx_nir_lower_cmat(b.shader, false, false, true, false));
-      nir_validate_shader(b.shader, "after agx_nir_lower_cmat fp8");
-      /* Match agx_compile_shader_nir_internal: scalarize vector ALU before
-       * agx_nir_lower_float8 (leaving vecN wrappers around e4m3fn2f/e5m22f). */
-      nir_lower_alu_to_scalar(b.shader, NULL, NULL);
-      ASSERT_TRUE(agx_nir_lower_float8(b.shader));
-      nir_validate_shader(b.shader, "after agx_nir_lower_float8 fp8 cmat");
-      nir_foreach_block(block, b.impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_alu)
-               continue;
-            nir_op op = nir_instr_as_alu(instr)->op;
-            EXPECT_NE(op, nir_op_f2f16);
-            EXPECT_NE(op, nir_op_f2f16_rtne);
-            EXPECT_NE(op, nir_op_f2f16_rtz);
-            if (tc.c == GLSL_TYPE_FLOAT) {
-               EXPECT_NE(op, nir_op_u2f32);
+         ASSERT_TRUE(agx_nir_lower_cmat(b.shader, false, false, gemm16, false));
+         nir_validate_shader(b.shader, "after agx_nir_lower_cmat fp8");
+         /* Match agx_compile_shader_nir_internal: scalarize vector ALU before
+          * agx_nir_lower_float8 (leaving vecN wrappers around e4m3fn2f/e5m22f).
+          */
+         nir_lower_alu_to_scalar(b.shader, NULL, NULL);
+         if (gemm16) {
+            ASSERT_TRUE(agx_nir_lower_float8_agx3c(b.shader));
+            nir_validate_shader(b.shader,
+                                "after agx_nir_lower_float8_agx3c cmat");
+            EXPECT_FALSE(agx_nir_lower_float8(b.shader));
+         } else {
+            ASSERT_TRUE(agx_nir_lower_float8(b.shader));
+         }
+         nir_validate_shader(b.shader, "after agx_nir_lower_float8 fp8 cmat");
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_op op = nir_instr_as_alu(instr)->op;
+               EXPECT_NE(op, nir_op_f2f16);
+               EXPECT_NE(op, nir_op_f2f16_rtne);
+               EXPECT_NE(op, nir_op_f2f16_rtz);
+               EXPECT_NE(op, nir_op_f2bf);
+               if (tc.c == GLSL_TYPE_FLOAT) {
+                  EXPECT_NE(op, nir_op_u2f32);
+               }
             }
          }
+         ralloc_free(b.shader);
       }
-      ralloc_free(b.shader);
    }
    glsl_type_singleton_decref();
 }
