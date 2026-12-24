@@ -532,23 +532,53 @@ split_cmat_muladd(nir_builder *b,
       k_splits = a_split->box.outer_cols;
    }
 
+   /* Saturation applies to the sum of C and the whole product. Saturating
+    * after every step along K would lose what a later step takes back, so add
+    * the product up on its own and then add C once.
+    */
+   const bool saturate = nir_intrinsic_saturate(intr);
+   const bool add_c_last = saturate && k_splits > 1;
+   const nir_cmat_signed signed_mask = nir_intrinsic_cmat_signed_mask(intr);
+   const bool result_signed = signed_mask & NIR_CMAT_RESULT_SIGNED;
+
+   /* uadd_sat takes no negative product. No driver offers that combination. */
+   assert(!add_c_last || result_signed ||
+          !(signed_mask & (NIR_CMAT_A_SIGNED | NIR_CMAT_B_SIGNED)));
+
    for (unsigned m = 0; m < m_splits; m++) {
       for (unsigned n = 0; n < n_splits; n++) {
          unsigned idx = m * n_splits + n;
          nir_deref_instr *dst_deref = result_split ? recreate_derefs(b, &intr->src[0], result_split->split_vars[idx]) : nir_src_as_deref(intr->src[0]);
          nir_deref_instr *c_deref = c_split ? recreate_derefs(b, &intr->src[3], c_split->split_vars[idx]) : nir_src_as_deref(intr->src[3]);
 
+         /* The sums between the steps go to the result, never to C, which the
+          * shader may read again.
+          */
+         nir_deref_instr *sum_deref = dst_deref, *acc_deref = c_deref;
+         if (add_c_last) {
+            b->cursor = nir_before_instr(instr);
+            nir_variable *product = nir_local_variable_create(impl, dst_deref->type, "cmat_product");
+            sum_deref = acc_deref = nir_build_deref_var(b, product);
+            nir_cmat_construct(b, &sum_deref->def,
+                               nir_imm_zero(b, 1, glsl_base_type_bit_size(glsl_get_cmat_description(product->type)->element_type)));
+         }
+
          for (unsigned k = 0; k < k_splits; k++) {
             unsigned a_idx = m * k_splits + k;
             unsigned b_idx = k * n_splits + n;
             nir_deref_instr *a_deref = a_split ? recreate_derefs(b, &intr->src[1], a_split->split_vars[a_idx]) : nir_src_as_deref(intr->src[1]);
             nir_deref_instr *b_deref = b_split ? recreate_derefs(b, &intr->src[2], b_split->split_vars[b_idx]) : nir_src_as_deref(intr->src[2]);
-            nir_deref_instr *k_dst_deref = k == k_splits - 1 ? dst_deref : c_deref;
             b->cursor = nir_before_instr(instr);
 
-            nir_cmat_muladd(b, &k_dst_deref->def, &a_deref->def, &b_deref->def, &c_deref->def,
-                            .saturate = nir_intrinsic_saturate(intr),
-                            .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr));
+            nir_cmat_muladd(b, &sum_deref->def, &a_deref->def, &b_deref->def, &acc_deref->def,
+                            .saturate = saturate && !add_c_last,
+                            .cmat_signed_mask = signed_mask);
+            acc_deref = sum_deref;
+         }
+
+         if (add_c_last) {
+            nir_cmat_binary_op(b, &dst_deref->def, &c_deref->def, &sum_deref->def,
+                               .alu_op = result_signed ? nir_op_iadd_sat : nir_op_uadd_sat);
          }
       }
    }
