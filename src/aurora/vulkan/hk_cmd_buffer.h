@@ -5904,6 +5904,7 @@ enum hk_cmd_submit_flag {
    HK_CMD_SUBMIT_HAS_RT_REPLAY       = BITFIELD_BIT(13),
    HK_CMD_SUBMIT_HAS_CCLEAR          = BITFIELD_BIT(14),
    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS = BITFIELD_BIT(15),
+   HK_CMD_SUBMIT_HAS_TIER1_SITES     = BITFIELD_BIT(16),
 };
 
 #define HK_CMD_SUBMIT_ALL_SLOW_MASK                                            \
@@ -5914,7 +5915,7 @@ enum hk_cmd_submit_flag {
     HK_CMD_SUBMIT_HAS_PURE_TS_QRESET | HK_CMD_SUBMIT_HAS_UNORDERED_TS |        \
     HK_CMD_SUBMIT_HAS_COVER_COPIES | HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT |       \
     HK_CMD_SUBMIT_HAS_RT_REPLAY | HK_CMD_SUBMIT_HAS_CCLEAR |                   \
-    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS)
+    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS | HK_CMD_SUBMIT_HAS_TIER1_SITES)
 /* Consecutive tiled CopyBufferToImage regions dispatched together
  * (hk_cmd_meta.c). The 64-byte GPU descriptor entries live in
  * hk_cmd_buffer::tiled_upload_regions and are uploaded as one table when the
@@ -6998,7 +6999,8 @@ struct hk_cmd_buffer {
 
    /* Recorded draw/dispatch sites emitted with a border-free / minLod-free
     * lazy twin on a late-sampled-descriptor layout (struct hk_lazy_twin_site),
-    * patched before submission if border/minLod emulation activates later. */
+    * patched before submission if border/minLod emulation activates later.
+    * Dispatches of a shader that waits for its Tier 1 code are sites too. */
    struct util_dynarray lazy_twin_sites;
    /* A reference on each struct hk_lazy_twin_ref the sites use, until the
     * sites are dropped. The sites have none of their own: all threads that
@@ -7022,6 +7024,10 @@ struct hk_cmd_buffer {
    uint32_t lazy_twin_patched_lod_bias_mask;
    uint32_t lazy_twin_patched_long_texel_mask;
    uint32_t lazy_twin_patched_min_lod_mask;
+   /* Whether a site waits for Tier 1 code, and hk_device::reopt.jobs_done + 1
+    * when the sites were last looked at (0: never). */
+   bool lazy_twin_needs_tier1;
+   uint32_t lazy_twin_tier1_checked;
 };
 
 static inline void
@@ -7420,6 +7426,8 @@ struct hk_lazy_twin_site {
    uint8_t minmax_uab_count;
    uint32_t minmax_uab_first;
    uint32_t min_lod_unemulated_mask;
+   /* Recorded with Tier 0 code, whose Tier 1 twin may still come. */
+   bool needs_tier1;
 
    uint64_t root_gpu;
    const void *root_cpu;
@@ -7437,7 +7445,9 @@ struct hk_lazy_twin_site {
       struct {
          uint64_t texture_pointers;
          uint32_t global_size[3];
+         /* The shader's workgroup, and the one it was launched with. */
          uint16_t local_size[3];
+         uint16_t launch_local[3];
          const void *push_cpu;
          uint16_t push_min_B;
          uint16_t push_size_B;

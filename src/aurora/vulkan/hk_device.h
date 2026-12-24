@@ -497,6 +497,10 @@ struct hk_device {
       uint32_t use_epoch;
       uint32_t hot_new_pending;
       uint32_t hot_recover_pending;
+      /* Goes up after each job, whether or not it made a twin. Recorded
+       * launches that wait for one are then looked at again
+       * (hk_cmd_buffer_patch_tier1_sites()). */
+      uint32_t jobs_done;
    } reopt;
 
    struct hk_descriptor_table occlusion_queries;

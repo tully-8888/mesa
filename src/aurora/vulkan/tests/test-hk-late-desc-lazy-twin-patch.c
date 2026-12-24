@@ -41,6 +41,8 @@
  * 10. A shader that only reads its late-bound texel buffers as floats records
  *     no patch sites. Its indirect dispatches batch, its indirect multi-draws
  *     take the fast loop, and it switches to the twin at the next dispatch.
+ * 11. A launch that waits for Tier 1 code as well as for emulation gets the
+ *     Tier 1 program while nothing needs emulation, and never after that.
  */
 
 #undef NDEBUG
@@ -1709,6 +1711,94 @@ test_compute_workgroup_split_mismatch(enum agx_chip chip)
 
    hk_api_shader_destroy(&f->dev.vk, &cs_split->vk, &f->dev.vk.alloc);
    hk_api_shader_destroy(&f->dev.vk, &cs_unsplit->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
+/* What the background compile has for the shaders of this test. */
+static struct hk_api_shader *tier1_twin;
+static bool tier1_pending;
+
+__typeof__(hk_api_shader_tier1_twin) __wrap_hk_api_shader_tier1_twin;
+struct hk_api_shader *
+__wrap_hk_api_shader_tier1_twin(const struct hk_api_shader *obj, bool *pending)
+{
+   *pending = tier1_pending;
+   return tier1_twin;
+}
+
+static void
+finish_tier1(struct patch_fixture *f, struct hk_api_shader *twin)
+{
+   tier1_twin = twin;
+   tier1_pending = false;
+   p_atomic_inc(&f->dev.reopt.jobs_done);
+}
+
+static void
+test_tier1_and_emulation(enum agx_chip chip, bool tier1_first)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+   struct hk_api_shader *shaders[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      shaders[i] = compile_stage(&f->dev, MESA_SHADER_COMPUTE,
+                                 build_sampled_2d_compute_shader(), 1, layouts);
+      CHECK(shaders[i]->border_source && !shaders[i]->border_emulating);
+   }
+
+   f->cmd.state.cs.shader = shaders[0];
+   f->cmd.state.cs.descriptors.root.sets[0] = UINT64_C(0x75000000);
+   f->cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+   hk_root_mark_dirty(&f->cmd.state.cs.descriptors);
+   hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
+   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                    struct hk_lazy_twin_site) == 1);
+   struct hk_lazy_twin_site *site = f->cmd.lazy_twin_sites.data;
+   CHECK(site->needs_border && !site->needs_tier1);
+   site->needs_tier1 = f->cmd.lazy_twin_needs_tier1 = true;
+   tier1_twin = NULL;
+   tier1_pending = true;
+
+   uint8_t recorded[40], tier1[40], emulating[40];
+   memcpy(recorded, site->record, 40);
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(site->needs_tier1 && f->cmd.lazy_twin_needs_tier1);
+   CHECK(!memcmp(recorded, site->record, 40));
+
+   if (tier1_first) {
+      finish_tier1(f, shaders[1]);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(!site->needs_tier1 && !f->cmd.lazy_twin_needs_tier1);
+      memcpy(tier1, site->record, 40);
+      CHECK(memcmp(tier1, recorded, 40));
+   }
+
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 1);
+   memcpy(emulating, site->record, 40);
+   CHECK(memcmp(emulating, recorded, 40));
+   CHECK(!tier1_first || memcmp(emulating, tier1, 40));
+
+   finish_tier1(f, shaders[1]);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(!f->cmd.lazy_twin_needs_tier1);
+   CHECK(!memcmp(emulating, site->record, 40));
+
+   tier1_twin = NULL;
+   for (unsigned i = 0; i < 2; ++i)
+      hk_api_shader_destroy(&f->dev.vk, &shaders[i]->vk, &f->dev.vk.alloc);
    free(late_layout);
    fixture_finish(f);
    free(f);
@@ -6691,6 +6781,12 @@ main(int argc, char **argv)
    test_compute_workgroup_split_mismatch(AGX_CHIP_G17P);
    test_compute_workgroup_split_mismatch(AGX_CHIP_G17S);
    test_compute_workgroup_split_mismatch(AGX_CHIP_G18G);
+   for (unsigned tier1_first = 0; tier1_first < 2; ++tier1_first) {
+      test_tier1_and_emulation(AGX_CHIP_G14G, tier1_first);
+      test_tier1_and_emulation(AGX_CHIP_G17P, tier1_first);
+      test_tier1_and_emulation(AGX_CHIP_G17S, tier1_first);
+      test_tier1_and_emulation(AGX_CHIP_G18G, tier1_first);
+   }
    test_unsignaled_external_wait_patching();
    test_m5_graphics_spilling_twin_render_resources(true);
    test_m5_graphics_spilling_twin_render_resources(false);

@@ -2419,6 +2419,7 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_api_shader_tier1_twin',
       '-Wl,--wrap=hk_device_ensure_geometry_heap',
       '-Wl,--wrap=hk_gen1_upload_rq_uniforms_ex',
       '-Wl,--wrap=agx3_g17p_compute_program_generate',

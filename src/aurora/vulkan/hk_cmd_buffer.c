@@ -1045,7 +1045,7 @@ hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
 {
    if (!site->needs_border && !site->needs_minmax &&
        !site->lod_bias_trigger_mask && !site->long_texel_trigger_mask &&
-       !site->min_lod_unemulated_mask)
+       !site->min_lod_unemulated_mask && !site->needs_tier1)
       return 0;
    bool held;
    if (site->kind == HK_LAZY_TWIN_SITE_FS2CS) {
@@ -1084,6 +1084,8 @@ hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
    cmd->lazy_twin_long_texel_mask |=
       dst->long_texel_trigger_mask & HK_LONG_TEXEL_MASK;
    cmd->lazy_twin_min_lod_mask |= dst->min_lod_unemulated_mask;
+   if (dst->needs_tier1)
+      cmd->lazy_twin_needs_tier1 = true;
    if (dst->cs && hk_lazy_twin_site_is_cdm(dst->kind))
       dst->cs->lazy_twin_sites++;
    return util_dynarray_num_elements(&cmd->lazy_twin_sites,
@@ -1126,6 +1128,8 @@ hk_cmd_buffer_reset_lazy_twin_sites(struct hk_cmd_buffer *cmd)
    p_atomic_set(&cmd->lazy_twin_patched_lod_bias_mask, 0);
    p_atomic_set(&cmd->lazy_twin_patched_long_texel_mask, 0);
    p_atomic_set(&cmd->lazy_twin_patched_min_lod_mask, 0);
+   cmd->lazy_twin_needs_tier1 = false;
+   cmd->lazy_twin_tier1_checked = 0;
 }
 
 static bool
@@ -1385,6 +1389,15 @@ hk_lazy_twin_site_needs_long_texel(const struct hk_lazy_twin_site *site,
       prev_patched_long_texel);
 }
 
+/* AGX3 streams bring their scratch along, AGX2 ones use the device's. */
+static bool
+hk_lazy_twin_patch_alloc_scratch(struct hk_device *dev,
+                                 const struct hk_lazy_twin_staged_patch *p)
+{
+   return agx_chip_agx3_path(dev->dev.chip) || !p->max_scratch_size ||
+          hk_device_alloc_scratch(dev, p->hw_stage, p->max_scratch_size);
+}
+
 /* Write staged patches to their records, and merge what the new programs need
  * into the streams that launch them. */
 static void
@@ -1419,16 +1432,19 @@ hk_cmd_buffer_write_lazy_twin_patches(
                   p->cs->scratch.fs.main = true;
                   p->cs->scratch.fs.preamble =
                      MAX2(p->cs->scratch.fs.preamble, pre);
+                  cmd->submit_summary.has_fs_scratch = true;
                   break;
                case MESA_SHADER_VERTEX:
                   p->cs->scratch.vs.main = true;
                   p->cs->scratch.vs.preamble =
                      MAX2(p->cs->scratch.vs.preamble, pre);
+                  cmd->submit_summary.has_vs_scratch = true;
                   break;
                default:
                   p->cs->scratch.cs.main = true;
                   p->cs->scratch.cs.preamble =
                      MAX2(p->cs->scratch.cs.preamble, pre);
+                  cmd->submit_summary.has_cs_scratch = true;
                   break;
                }
             }
@@ -1644,6 +1660,9 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
             res = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
             break;
          }
+         /* An emulating twin is no Tier 0 code. */
+         if (twin != orig)
+            site->needs_tier1 = false;
 
          if (site->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT ||
              site->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT ||
@@ -1655,12 +1674,7 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
          simple_mtx_unlock(&site->ref->lock);
       }
 
-      if (!ok) {
-         res = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         break;
-      }
-      if (!agx_chip_agx3_path(dev->dev.chip) && p->max_scratch_size &&
-          !hk_device_alloc_scratch(dev, p->hw_stage, p->max_scratch_size)) {
+      if (!ok || !hk_lazy_twin_patch_alloc_scratch(dev, p)) {
          res = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          break;
       }
@@ -1736,6 +1750,79 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
    return res;
 }
 
+/* Switch dispatches recorded with Tier 0 code to the Tier 1 twin made since.
+ * Both compute the same, so one that cannot be patched stays as it is. No such
+ * site is in a command buffer that can be pending when it is submitted. */
+static void
+hk_cmd_buffer_patch_tier1_sites(struct hk_device *dev,
+                                struct hk_cmd_buffer *cmd)
+{
+   if (!cmd->lazy_twin_needs_tier1)
+      return;
+
+   /* Read before the shaders: a job that ends in between brings the next
+    * submission back here. */
+   uint32_t token = p_atomic_read(&dev->reopt.jobs_done) + 1u;
+   if (!token)
+      token = 1u;
+   if (cmd->lazy_twin_tier1_checked == token)
+      return;
+
+   struct hk_lazy_twin_staged_patch *staged =
+      calloc(util_dynarray_num_elements(&cmd->lazy_twin_sites,
+                                        struct hk_lazy_twin_site),
+             sizeof(*staged));
+   if (!staged)
+      return;
+
+   struct hk_lazy_twin_patch_alloc alloc = {
+      .dev = dev,
+      .cmd = cmd,
+      .cached = hk_g17p_cached_cmd_memory(&dev->dev),
+   };
+   unsigned staged_count = 0;
+   bool waiting = false;
+
+   simple_mtx_lock(&dev->lazy_twin_patch_lock);
+   util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site,
+                         site) {
+      if (!site->needs_tier1 || unlikely(!site->record))
+         continue;
+
+      struct hk_lazy_twin_staged_patch *p = &staged[staged_count];
+      bool pending = false;
+      simple_mtx_lock(&site->ref->lock);
+      struct hk_api_shader *orig = site->ref->shader;
+      struct hk_api_shader *twin =
+         orig ? hk_api_shader_tier1_twin(orig, &pending) : NULL;
+      if (twin) {
+         /* Compiled from the same NIR, it finds all it reads in the root. */
+         assert(hk_shader_root_size(hk_only_variant(twin)) <= site->root_size);
+         assert(!(hk_only_variant(orig)->info.agx3_root_reads &
+                  ~hk_only_variant(twin)->info.agx3_root_reads &
+                  HK_ROOT_PROVEN_CS_NO_GROUP_COUNT));
+
+         if (hk_patch_compute_lazy_twin_site(dev, &alloc, site, twin, p) &&
+             hk_lazy_twin_patch_alloc_scratch(dev, p))
+            staged_count++;
+         else
+            memset(p, 0, sizeof(*p));
+      }
+      simple_mtx_unlock(&site->ref->lock);
+
+      site->needs_tier1 = pending;
+      waiting |= pending;
+   }
+
+   hk_cmd_buffer_write_lazy_twin_patches(cmd, &alloc, staged, staged_count);
+   cmd->lazy_twin_tier1_checked = token;
+   cmd->lazy_twin_needs_tier1 = waiting;
+   if (!waiting)
+      cmd->submit_flags &= ~HK_CMD_SUBMIT_HAS_TIER1_SITES;
+   simple_mtx_unlock(&dev->lazy_twin_patch_lock);
+   free(staged);
+}
+
 VkResult
 hk_submit_patch_lazy_twin_sites(struct hk_device *dev,
                                 struct vk_command_buffer *const *cmds,
@@ -1743,12 +1830,13 @@ hk_submit_patch_lazy_twin_sites(struct hk_device *dev,
 {
    for (unsigned i = 0; i < count; ++i) {
       struct hk_cmd_buffer *cmd = (struct hk_cmd_buffer *)cmds[i];
-      if (!hk_cmd_buffer_needs_lazy_twin_patch(dev, cmd, force_full, NULL,
-                                               NULL, NULL, NULL, NULL))
-         continue;
-      VkResult res = hk_cmd_buffer_patch_lazy_twin_sites(cmd, force_full);
-      if (res != VK_SUCCESS)
-         return res;
+      if (hk_cmd_buffer_needs_lazy_twin_patch(dev, cmd, force_full, NULL, NULL,
+                                              NULL, NULL, NULL)) {
+         VkResult res = hk_cmd_buffer_patch_lazy_twin_sites(cmd, force_full);
+         if (res != VK_SUCCESS)
+            return res;
+      }
+      hk_cmd_buffer_patch_tier1_sites(dev, cmd);
    }
    return VK_SUCCESS;
 }
@@ -3299,6 +3387,9 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
          }
       }
    }
+
+   if (cmd->lazy_twin_needs_tier1)
+      flags |= HK_CMD_SUBMIT_HAS_TIER1_SITES;
 
    summary.has_single_stream =
       (summary.sq_count[HK_SYNC_VDM] + summary.sq_count[HK_SYNC_CDM]) == 1;

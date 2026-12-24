@@ -1276,7 +1276,8 @@ hk_api_shader_update_fast_bind(struct hk_api_shader *obj)
 
 /* Return a heap-owned lazy-twin ref indirection for obj (or its tier0 owner),
  * creating one atomically on demand if obj was not itself a late-descriptor
- * lazy-twin shader (e.g. a plain VS paired with a late lazy-twin FS in FS2CS). */
+ * lazy-twin shader (e.g. a plain VS paired with a late lazy-twin FS in FS2CS,
+ * or a compute shader whose recorded launches wait for Tier 1). */
 static inline struct hk_lazy_twin_ref *
 hk_api_shader_get_lazy_twin_ref(struct hk_api_shader *obj)
 {
@@ -1298,6 +1299,12 @@ hk_api_shader_get_lazy_twin_ref(struct hk_api_shader *obj)
    }
    return created;
 }
+
+/* The Tier 1 twin of a Tier 0 shader. NULL if there is none, with *pending set
+ * while a background compile may still make one. The caller holds the lock of
+ * the shader's lazy_twin_ref, which keeps both alive. */
+struct hk_api_shader *hk_api_shader_tier1_twin(const struct hk_api_shader *obj,
+                                               bool *pending);
 
 /* Serialize NIR that a shader keeps in a blob of its own, compressing when
  * smaller. Caller owns *out_data (free()). */

@@ -19095,7 +19095,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * VkEvent wait or a wait whose signal is not submitted yet, or an earlier
     * one is still pending on any device queue, force full emulation so a
     * sampler/view created before vkSetEvent() or vkSignalSemaphore() cannot
-    * execute against an unpatched CB queued behind it. */
+    * execute against an unpatched CB queued behind it.
+    * Dispatches that wait for Tier 1 code get it here as well. */
    bool submit_has_host_wait = false;
    bool submit_has_external_wait = false;
    bool submit_has_unmaterialized_wait = false;
@@ -19121,6 +19122,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                                    submit->command_buffer_count);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    if (unlikely(force_full_lazy_twins ||
+                (submit_flags & HK_CMD_SUBMIT_HAS_TIER1_SITES) ||
                 p_atomic_read(&pdev->border_emulation) ||
                 p_atomic_read(&pdev->minmax_emulation) ||
                 p_atomic_read(&pdev->min_lod_emulation_mask) ||

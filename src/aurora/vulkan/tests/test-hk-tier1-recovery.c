@@ -7,6 +7,9 @@
  * its own on one shader cache directory. An interrupted run holds the
  * background compiles back until its device is gone, which cancels them, so it
  * leaves only Tier 0 shaders behind.
+ *
+ * Also command buffers that are recorded while there is only Tier 0, and
+ * submitted again when there is Tier 1.
  */
 #include <ftw.h>
 #include <string.h>
@@ -1548,6 +1551,237 @@ cancel_aborts_inflight(void)
    end_one(p);
 }
 
+/* What the application of recorded_dispatches() records. The last dispatch is
+ * indirect. */
+static const uint32_t grids[][3] = {
+   {1, 1, 1}, {4096, 1, 1}, {64, 64, 1}, {8, 8, 8}, {0},
+};
+#define NUM_LAUNCHES ARRAY_SIZE(grids)
+
+static struct hk_cmd_buffer *
+record(VkCommandBuffer cmd, VkCommandBufferUsageFlags usage,
+       VkPipeline pipeline, VkBuffer indirect)
+{
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = usage,
+   };
+   CHECK(PROC(BeginCommandBuffer)(cmd, &begin) == VK_SUCCESS);
+   PROC(CmdBindPipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+   PROC(CmdPushConstants)(cmd, run.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8,
+                          &(uint64_t){0});
+   for (unsigned i = 0; i < NUM_LAUNCHES - 1; i++)
+      PROC(CmdDispatch)(cmd, grids[i][0], grids[i][1], grids[i][2]);
+   PROC(CmdDispatchIndirect)(cmd, indirect, 0);
+   CHECK(PROC(EndCommandBuffer)(cmd) == VK_SUCCESS);
+   return hk_cmd_buffer_from_handle(cmd);
+}
+
+static void
+submit(VkCommandBuffer cmd)
+{
+   VkQueue queue;
+   PROC(GetDeviceQueue)(run.device, 0, 0, &queue);
+   const VkSubmitInfo info = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1, .pCommandBuffers = &cmd,
+   };
+   CHECK(PROC(QueueSubmit)(queue, 1, &info, VK_NULL_HANDLE) == VK_SUCCESS);
+   CHECK(PROC(QueueWaitIdle)(queue) == VK_SUCCESS);
+}
+
+/* A launch: the address of its program, and the rest. */
+struct launch {
+   uint32_t program[3];
+   uint32_t rest[10];
+};
+
+static struct launch
+read_launch(const void *record)
+{
+   const bool agx2 = agx_chip_is_agx2(run.dev->dev.chip);
+   struct launch l = {0};
+   memcpy(l.rest, record, (agx2 ? 8 : 10) * 4);
+   for (unsigned i = 0; i < (agx2 ? 1 : 3); i++) {
+      const uint32_t mask = agx2 || i ? ~0u : ~BITFIELD_MASK(22);
+      l.program[i] = l.rest[1 + i] & mask;
+      l.rest[1 + i] &= ~mask;
+   }
+   return l;
+}
+
+/* The launches that wait for Tier 1, or did. */
+static void
+read_launches(const struct hk_cmd_buffer *cmd, struct launch out[NUM_LAUNCHES])
+{
+   CHECK(util_dynarray_num_elements(&cmd->lazy_twin_sites,
+                                    struct hk_lazy_twin_site) == NUM_LAUNCHES);
+   const struct hk_lazy_twin_site *sites = cmd->lazy_twin_sites.data;
+   for (unsigned i = 0; i < NUM_LAUNCHES; i++)
+      out[i] = read_launch(sites[i].record);
+}
+
+static bool
+waits_for_tier1(const struct hk_cmd_buffer *cmd)
+{
+   CHECK(cmd->lazy_twin_needs_tier1 ==
+         !!(cmd->submit_flags & HK_CMD_SUBMIT_HAS_TIER1_SITES));
+   return cmd->lazy_twin_needs_tier1;
+}
+
+/* The launch in other, a recording of the same commands, that corresponds to
+ * the one of site in cmd. */
+static struct launch
+same_launch(const struct hk_cmd_buffer *cmd,
+            const struct hk_lazy_twin_site *site,
+            const struct hk_cmd_buffer *other)
+{
+   const struct list_head *node = other->control_streams.next;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      CHECK(node != &other->control_streams);
+      if (cs == site->cs) {
+         const size_t offset = (uint8_t *)site->record - (uint8_t *)cs->start;
+         return read_launch(
+            (uint8_t *)list_entry(node, struct hk_cs, node)->start + offset);
+      }
+      node = node->next;
+   }
+   CHECK(!"the stream of the site");
+   return (struct launch){0};
+}
+
+/* A command buffer that is recorded once goes to Tier 1 with the submission
+ * after the compile, and then has the launches it would get if it was recorded
+ * again. */
+static void
+recorded_dispatches(void)
+{
+   step = "recorded dispatches";
+   new_cache_dir();
+   begin_run(NORMAL, NULL, 0);
+   VkCommandBuffer reused;
+   const VkCommandBufferAllocateInfo cmd_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = run.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   CHECK(PROC(AllocateCommandBuffers)(run.device, &cmd_info, &reused) ==
+         VK_SUCCESS);
+   VkBuffer indirect;
+   const VkBufferCreateInfo buffer_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = sizeof(VkDispatchIndirectCommand),
+      .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+   };
+   CHECK(PROC(CreateBuffer)(run.device, &buffer_info, NULL, &indirect) ==
+         VK_SUCCESS);
+   VkMemoryRequirements req;
+   PROC(GetBufferMemoryRequirements)(run.device, indirect, &req);
+   VkDeviceMemory memory;
+   const VkMemoryAllocateInfo memory_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.size,
+      .memoryTypeIndex = ffs(req.memoryTypeBits) - 1,
+   };
+   CHECK(PROC(AllocateMemory)(run.device, &memory_info, NULL, &memory) ==
+         VK_SUCCESS);
+   CHECK(PROC(BindBufferMemory)(run.device, indirect, memory, 0) == VK_SUCCESS);
+
+   p_atomic_set(&hold_compute, true);
+   VkPipeline p, refused, destroyed;
+   CHECK(create_compute(0, (struct how){0}, &p) == VK_SUCCESS);
+
+   /* There is no later submission, or the GPU may be at work until then. */
+   struct hk_cmd_buffer *cmd =
+      record(reused, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, p, indirect);
+   CHECK(!waits_for_tier1(cmd) && !cmd->lazy_twin_sites.size);
+   record(reused, VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT, p, indirect);
+   CHECK(!waits_for_tier1(cmd) && !cmd->lazy_twin_sites.size);
+
+   struct launch tier0[NUM_LAUNCHES], now[NUM_LAUNCHES], then[NUM_LAUNCHES];
+   record(reused, 0, p, indirect);
+   read_launches(cmd, tier0);
+   for (unsigned i = 0; i < 2; i++) {
+      submit(reused);
+      read_launches(cmd, now);
+      CHECK(waits_for_tier1(cmd));
+      CHECK(!memcmp(now, tier0, sizeof(now)));
+   }
+
+   p_atomic_set(&hold_compute, false);
+   finish_background();
+   submit(reused);
+   read_launches(cmd, now);
+   CHECK(!waits_for_tier1(cmd));
+   struct hk_api_shader *tier1 = dispatched(p);
+   CHECK(tier1->tier0_origin);
+   bool kept = false;
+   util_dynarray_foreach(&cmd->lazy_twin_bos, struct agx_bo *, bo)
+      kept |= *bo == hk_only_variant(tier1)->only_linked->b.bo;
+   CHECK(kept);
+
+   const struct hk_cmd_buffer *again = record(run.cmd, 0, p, indirect);
+   CHECK(!waits_for_tier1(again) && !again->lazy_twin_sites.size);
+   const struct hk_lazy_twin_site *sites = cmd->lazy_twin_sites.data;
+   for (unsigned i = 0; i < NUM_LAUNCHES; i++) {
+      CHECK(memcmp(now[i].program, tier0[i].program, sizeof(now[i].program)));
+      /* An indirect launch can be in memory of its own. */
+      if (i == NUM_LAUNCHES - 1) {
+         CHECK(!memcmp(&now[i].rest[4], &tier0[i].rest[4], 8));
+         continue;
+      }
+      const struct launch fresh = same_launch(cmd, &sites[i], again);
+      CHECK(memcmp(fresh.program, tier0[i].program, sizeof(fresh.program)));
+      CHECK(!memcmp(fresh.rest, now[i].rest, sizeof(fresh.rest)));
+   }
+
+   const uint32_t pack_gen = cmd->pack_gen;
+   submit(reused);
+   read_launches(cmd, then);
+   CHECK(!memcmp(then, now, sizeof(now)) && cmd->pack_gen == pack_gen);
+
+   /* No Tier 1 will come. */
+   refuse_tier1 = true;
+   CHECK(create_compute(1, (struct how){0}, &refused) == VK_SUCCESS);
+   record(reused, 0, refused, indirect);
+   CHECK(waits_for_tier1(cmd));
+   finish_background();
+   refuse_tier1 = false;
+   read_launches(cmd, tier0);
+   submit(reused);
+   read_launches(cmd, now);
+   CHECK(!waits_for_tier1(cmd));
+   CHECK(!memcmp(now, tier0, sizeof(now)));
+
+   /* The shader is gone, and its compile with it. A cache would keep both. */
+   const VkPipelineCache cache = run.cache;
+   struct vk_pipeline_cache *mem_cache = run.dev->vk.mem_cache;
+   run.cache = VK_NULL_HANDLE;
+   run.dev->vk.mem_cache = NULL;
+   p_atomic_set(&hold_compute, true);
+   CHECK(create_compute(2, (struct how){0}, &destroyed) == VK_SUCCESS);
+   run.dev->vk.mem_cache = mem_cache;
+   run.cache = cache;
+   record(reused, 0, destroyed, indirect);
+   CHECK(waits_for_tier1(cmd));
+   read_launches(cmd, tier0);
+   destroy(destroyed);
+   sites = cmd->lazy_twin_sites.data;
+   CHECK(!sites[0].ref->shader);
+   struct vk_command_buffer *vk_cmd = &cmd->vk;
+   CHECK(hk_submit_patch_lazy_twin_sites(run.dev, &vk_cmd, 1, false) ==
+         VK_SUCCESS);
+   read_launches(cmd, now);
+   CHECK(!waits_for_tier1(cmd));
+   CHECK(!memcmp(now, tier0, sizeof(now)));
+   p_atomic_set(&hold_compute, false);
+
+   destroy(p);
+   destroy(refused);
+   PROC(DestroyBuffer)(run.device, indirect, NULL);
+   PROC(FreeMemory)(run.device, memory, NULL);
+   end_run();
+}
+
 int
 main(void)
 {
@@ -1574,6 +1808,7 @@ main(void)
    hot_recovered_uses_reopt_pool();
    hot_recovered_requeue_promotes_to_reopt();
    cancel_aborts_inflight();
+   recorded_dispatches();
 
    for (unsigned i = 0; i < NUM_SEEDS; i++)
       free(reference[i].data);

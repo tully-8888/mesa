@@ -20844,14 +20844,7 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
        !hk_twin_prebuild_release(dev, obj))
       return;
 
-   if (obj->tier1_reopt)
-      hk_tier1_reopt_cancel_and_destroy(dev, obj);
-   hk_tier1_source_unref(obj->tier1_source);
-
-   const bool owns_payload = obj->binary_cache_entry == NULL;
-   const uint32_t owned_mask =
-      obj->sample_source ? obj->sample_source->owned_mask : 0;
-
+   /* First: a submission that holds the lock may be using the Tier 1 twin. */
    if (!obj->tier0_origin) {
       struct hk_lazy_twin_ref *ref =
          __atomic_load_n(&obj->lazy_twin_ref, __ATOMIC_ACQUIRE);
@@ -20863,6 +20856,14 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
          __atomic_store_n(&obj->lazy_twin_ref, NULL, __ATOMIC_RELEASE);
       }
    }
+
+   if (obj->tier1_reopt)
+      hk_tier1_reopt_cancel_and_destroy(dev, obj);
+   hk_tier1_source_unref(obj->tier1_source);
+
+   const bool owns_payload = obj->binary_cache_entry == NULL;
+   const uint32_t owned_mask =
+      obj->sample_source ? obj->sample_source->owned_mask : 0;
 
    hk_foreach_variant(obj, shader) {
       const unsigned i = shader - obj->variants;
@@ -22147,6 +22148,24 @@ hk_tier1_reopt_cancel_and_destroy(struct hk_device *dev,
    hk_api_shader_update_fast_bind(obj);
 }
 
+struct hk_api_shader *
+hk_api_shader_tier1_twin(const struct hk_api_shader *obj, bool *pending)
+{
+   struct hk_tier1_reopt *reopt = obj->tier1_reopt;
+
+   *pending = false;
+   if (!reopt)
+      return NULL;
+
+   /* A job that is done has dropped its source. */
+   simple_mtx_lock(&reopt->lock);
+   struct hk_api_shader *twin =
+      __atomic_load_n(&obj->tier1_twin, __ATOMIC_RELAXED);
+   *pending = !twin && reopt->source;
+   simple_mtx_unlock(&reopt->lock);
+   return twin;
+}
+
 static bool
 hk_nir_instr_count_exceeds(const nir_shader *nir, unsigned limit)
 {
@@ -22632,7 +22651,8 @@ hk_tier1_reopt_compile(struct hk_tier1_reopt *reopt,
       struct hk_api_shader *orig = reopt->orig_obj;
       opt->tier0_origin = orig;
       opt->late_desc_lazy_twin = orig->late_desc_lazy_twin;
-      opt->lazy_twin_ref = orig->lazy_twin_ref;
+      opt->lazy_twin_ref =
+         __atomic_load_n(&orig->lazy_twin_ref, __ATOMIC_ACQUIRE);
       opt->border_source = orig->border_source;
       opt->border_set_mask = orig->border_set_mask;
       opt->minmax_source = orig->minmax_source;
@@ -22700,6 +22720,7 @@ hk_tier1_reopt_finish_job(struct hk_tier1_reopt *reopt)
    struct hk_tier1_source *source = reopt->source;
    reopt->source = NULL;
    simple_mtx_unlock(&reopt->lock);
+   p_atomic_inc(&reopt->dev->reopt.jobs_done);
 
    hk_tier1_source_unref(source);
    hk_tier1_reopt_release(reopt->dev, reopt->recovered, reopt->job_size);

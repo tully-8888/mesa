@@ -717,7 +717,8 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
-  # Shaders whose Tier 1 compile was cancelled at exit get it from the next run.
+  # Shaders whose Tier 1 compile was cancelled at exit get it from the next run,
+  # and command buffers recorded before Tier 1 was ready when submitted again.
   if with_shader_cache
     foreach chip : ['g13g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
       test(
@@ -727,7 +728,7 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
           files('../gallium/drivers/aurora/tests/run-shim.py'),
           libasahi_noop_drm_shim, hk_tier1_recovery_test,
         ],
-        env : ['ASAHI_SHIM_CHIP=' + chip],
+        env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1'],
         suite : ['asahi'],
         timeout : 120,
       )

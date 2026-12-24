@@ -859,6 +859,20 @@ hk_cs_needs_minmax_twin_relaxed(const struct hk_physical_device *phys,
            shader->minmax_set_mask) != 0;
 }
 
+/* Whether dispatches of `shader` use its Tier 1 twin once there is one. The
+ * alternates below are kept with the shader, and the twin has none. */
+static bool
+hk_compute_takes_tier1(const struct hk_api_shader *shader)
+{
+   return unlikely(shader->tier1_reopt) && !shader->identity_copy4 &&
+          !shader->im2col_vec4 && !shader->compute_pair &&
+          !shader->compute_pair_producer && !shader->depthwise_vec4 &&
+          !shader->gemm_cmat16 && !shader->gemm_cmat32 &&
+          !shader->gemm_cmat64 && !shader->tensor_op_primary &&
+          !shader->tensor_op_secondary && !shader->byte_stencil &&
+          !shader->stencil_2d && !shader->compute_opt;
+}
+
 static struct hk_tier1_reopt *
 hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
 {
@@ -888,14 +902,7 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
       }
    }
 
-   if (shader && shader == tier0_orig && unlikely(shader->tier1_reopt) &&
-       !shader->identity_copy4 && !shader->im2col_vec4 &&
-       !shader->compute_pair && !shader->compute_pair_producer &&
-       !shader->depthwise_vec4 && !shader->gemm_cmat16 &&
-       !shader->gemm_cmat32 && !shader->gemm_cmat64 &&
-       !shader->tensor_op_primary && !shader->tensor_op_secondary &&
-       !shader->byte_stencil && !shader->stencil_2d &&
-       !shader->compute_opt) {
+   if (shader && shader == tier0_orig && hk_compute_takes_tier1(shader)) {
       struct hk_api_shader *opt =
          __atomic_load_n(&shader->tier1_twin, __ATOMIC_ACQUIRE);
       if (opt)
@@ -907,23 +914,38 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
    return NULL;
 }
 
-/* Whether a lazy twin may still replace the launch of `s` that is being
- * recorded, so that the launch needs a patch site. */
+/* Whether a launch of `api` that is recorded now can move to the Tier 1 twin
+ * later. There has to be a later submission, and the GPU may not be reading the
+ * launch at that time. */
+static bool
+hk_cs_launch_waits_for_tier1(const struct hk_cmd_buffer *cmd,
+                             const struct hk_api_shader *api)
+{
+   return hk_compute_takes_tier1(api) &&
+          !(cmd->usage_flags & (VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
+                                VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT));
+}
+
+/* Whether a lazy twin or the Tier 1 twin may still replace the launch of `s`
+ * that is being recorded, so that the launch needs a patch site. */
 static bool
 hk_cs_launch_is_late_lazy(const struct hk_cmd_buffer *cmd,
                           const struct hk_shader *s)
 {
    struct hk_api_shader *api = cmd->state.cs.shader;
 
-   return !cmd->in_meta && hk_api_shader_is_late_lazy(api) &&
-          s == hk_only_variant(api) &&
-          ((api->border_source &&
+   if (cmd->in_meta || !api || s != hk_only_variant(api))
+      return false;
+
+   return hk_cs_launch_waits_for_tier1(cmd, api) ||
+          (hk_api_shader_is_late_lazy(api) &&
+           ((api->border_source &&
             hk_descriptor_state_may_need_late_border(&cmd->state.cs.descriptors,
                                                      api->border_set_mask)) ||
            (api->minmax_source &&
             hk_descriptor_state_may_need_late_minmax(&cmd->state.cs.descriptors,
                                                      api->minmax_set_mask)) ||
-           api->min_lod_source || api->lod_bias_source || api->long_texel_source);
+           api->min_lod_source || api->lod_bias_source || api->long_texel_source));
 }
 
 /* The patch site of a launch of the bound shader, recorded with this grid (in
@@ -936,25 +958,16 @@ hk_cs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs, void *record,
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct hk_compute_state *state = &cmd->state.cs;
    const struct hk_descriptor_state *desc = &state->descriptors;
-   const struct hk_api_shader *api = state->shader;
+   struct hk_api_shader *api = state->shader;
 
    struct hk_lazy_twin_site site = {
       .kind = agx_chip_is_agx2(dev->dev.chip) ? HK_LAZY_TWIN_SITE_AGX2_CDM
               : agx_is_indirect(grid) ? HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT
                                       : HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
-      .ref = api->lazy_twin_ref,
+      .ref = hk_api_shader_get_lazy_twin_ref(api),
       .cs = cs,
       .record = record,
-      .needs_border = api->border_source != NULL,
-      .needs_minmax = api->minmax_source != NULL,
-      .lod_bias_trigger_mask =
-         api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-      .long_texel_trigger_mask =
-         api->long_texel_source ? api->long_texel_trigger_mask : 0,
-      .min_lod_unemulated_mask =
-         api->min_lod_source
-            ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
-            : 0,
+      .needs_tier1 = hk_cs_launch_waits_for_tier1(cmd, api),
       .root_gpu = desc->uploaded_root.gpu,
       .root_cpu = desc->uploaded_root.cpu,
       .root_size = desc->uploaded_root_size,
@@ -962,6 +975,7 @@ hk_cs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs, void *record,
          .texture_pointers = texture_pointers,
          .global_size = {grid.count[0], grid.count[1], grid.count[2]},
          .local_size = {local_size.x, local_size.y, local_size.z},
+         .launch_local = {local_size.x, local_size.y, local_size.z},
          .cdm_mode = (uint8_t)grid.mode,
          .coalesced_local = state->lazy_coalesced_local,
          .split_local = state->lazy_split_local,
@@ -974,9 +988,43 @@ hk_cs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs, void *record,
       memcpy(site.comp.local_size, state->lazy_unsplit_local,
              sizeof(site.comp.local_size));
    }
-   hk_cmd_lazy_twin_site_init_border(cmd, &site, desc, api->border_set_mask);
-   hk_cmd_lazy_twin_site_init_minmax(cmd, &site, desc, api->minmax_set_mask);
+   /* Without late descriptors, recording knew what needs emulation. */
+   if (hk_api_shader_is_late_lazy(api)) {
+      site.needs_border = api->border_source != NULL;
+      site.needs_minmax = api->minmax_source != NULL;
+      site.lod_bias_trigger_mask =
+         api->lod_bias_source ? api->lod_bias_trigger_mask : 0;
+      site.long_texel_trigger_mask =
+         api->long_texel_source ? api->long_texel_trigger_mask : 0;
+      site.min_lod_unemulated_mask =
+         api->min_lod_source
+            ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
+            : 0;
+      hk_cmd_lazy_twin_site_init_border(cmd, &site, desc, api->border_set_mask);
+      hk_cmd_lazy_twin_site_init_minmax(cmd, &site, desc, api->minmax_set_mask);
+   }
    return site;
+}
+
+/* The most threads that a launch of `s` with another workgroup than the
+ * shader's own can give it. */
+static uint32_t
+hk_max_reshaped_threads(const struct hk_device *dev, const struct hk_shader *s)
+{
+   const uint32_t gprs =
+      MAX2((uint32_t)s->b.info.nr_gprs, (uint32_t)s->b.info.nr_preamble_gprs);
+   uint32_t threads =
+      dev->vk.physical->properties.maxComputeWorkGroupInvocations;
+
+   if (gprs > 256u)
+      return 0;
+   if (s->b.info.stats.threads)
+      threads = MIN2(threads, s->b.info.stats.threads);
+   if (gprs) {
+      threads =
+         MIN2(threads, agx_occupancy_for_register_count(gprs).max_threads);
+   }
+   return threads;
 }
 
 /* Whether a strong flush recorded for `dev` with this request has memory
@@ -10098,15 +10146,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
       const uint32_t eff_gprs = MAX2((uint32_t)selected->b.info.nr_gprs,
                                      (uint32_t)selected->b.info.nr_preamble_gprs);
-      uint32_t max_wg =
-         dev->vk.physical->properties.maxComputeWorkGroupInvocations;
-      if (selected->b.info.stats.threads)
-         max_wg = MIN2(max_wg, selected->b.info.stats.threads);
-      if (eff_gprs > 256u)
-         max_wg = 0;
-      else if (eff_gprs)
-         max_wg = MIN2(max_wg,
-                       agx_occupancy_for_register_count(eff_gprs).max_threads);
+      const uint32_t max_wg = hk_max_reshaped_threads(dev, selected);
       /* Short, low-register, loop-free pure-global shaders still hit AGX3's
        * per-WG CDM launch floor at wg=256 on massive grids; coalesce them up
        * to 512 threads (>= 1024 WGs). Account for native constant-program
@@ -10405,16 +10445,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          if (fast->wg_coalesce_eligible) {
             const uint32_t eff_gprs = MAX2((uint32_t)s->b.info.nr_gprs,
                                            (uint32_t)s->b.info.nr_preamble_gprs);
-            uint32_t max_wg =
-               dev->vk.physical->properties.maxComputeWorkGroupInvocations;
-            if (s->b.info.stats.threads)
-               max_wg = MIN2(max_wg, s->b.info.stats.threads);
-            if (eff_gprs > 256u)
-               max_wg = 0;
-            else if (eff_gprs)
-               max_wg = MIN2(
-                  max_wg, agx_occupancy_for_register_count(eff_gprs).max_threads);
-            fast->wg_max_threads = max_wg;
+            fast->wg_max_threads = hk_max_reshaped_threads(dev, s);
             fast->wg_target_threads =
                (!s->b.info.has_loops && s->b.info.stats.instrs <= 64u &&
                 eff_gprs <= 24u)
@@ -11515,6 +11546,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                                   local_size[1] != fast->launch_local[1] ||
                                   local_size[2] != fast->launch_local[2];
       site.comp.split_local = fast->s->b.info.launch_size[0] != 0;
+      memcpy(site.comp.launch_local, local_size, sizeof(local_size));
       hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
    }
    cs->current = (uint32_t *)(out + sizeof(rec));
@@ -11965,14 +11997,26 @@ hk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
 }
 
 static inline void
-hk_lazy_twin_compute_local_size(const struct hk_lazy_twin_site *site,
+hk_lazy_twin_compute_local_size(const struct hk_device *dev,
+                                const struct hk_lazy_twin_site *site,
+                                const struct hk_api_shader *twin,
                                 const struct hk_shader *s, bool indirect,
                                 uint32_t out[3])
 {
+   const uint16_t *launched = site->comp.launch_local;
+
    if (!indirect && !site->comp.in_threads && s->b.info.launch_size[0]) {
       out[0] = s->b.info.launch_size[0];
       out[1] = s->b.info.launch_size[1];
       out[2] = s->b.info.launch_size[2];
+   } else if (!indirect && site->comp.coalesced_local && twin->tier0_origin &&
+              (s->info.agx3_root_reads & HK_ROOT_PROVEN_WG_COALESCE_SAFE) &&
+              (uint32_t)launched[0] * launched[1] * launched[2] <=
+                 hk_max_reshaped_threads(dev, s)) {
+      /* Tier 1 is launched like Tier 0, if it has room for the workgroup. */
+      out[0] = launched[0];
+      out[1] = launched[1];
+      out[2] = launched[2];
    } else if (!indirect &&
               (site->comp.coalesced_local || site->comp.split_local) &&
               s->b.info.workgroup_size[0]) {
@@ -12412,7 +12456,7 @@ hk_patch_compute_lazy_twin_site(struct hk_device *dev,
                       site->comp.global_size[2]},
          };
          uint32_t local_size[3];
-         hk_lazy_twin_compute_local_size(site, s, false, local_size);
+         hk_lazy_twin_compute_local_size(dev, site, twin, s, false, local_size);
          struct agx_workgroup wg =
             agx_workgroup(local_size[0], local_size[1], local_size[2]);
          uint32_t words[10] = {0};
@@ -12449,7 +12493,7 @@ hk_patch_compute_lazy_twin_site(struct hk_device *dev,
 
    const bool indirect = site->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT;
    uint32_t local_size[3];
-   hk_lazy_twin_compute_local_size(site, s, indirect, local_size);
+   hk_lazy_twin_compute_local_size(dev, site, twin, s, indirect, local_size);
    return hk_patch_agx3_cdm_shader_lazy_twin_site(
       dev, alloc, site, s, root_ptr, root_cpu, site->comp.texture_pointers,
       site->comp.global_size, local_size, indirect,
