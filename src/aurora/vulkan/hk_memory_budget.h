@@ -7,12 +7,14 @@
 #include <stdint.h>
 
 /* Reserve max(1 GiB, 2% of RAM) of system memory for the kernel and desktop.
- * Refuse allocations of 1 MiB or more that would dip below this reserve.
+ * Refuse allocations of 1 MiB or more that would dip below this reserve, or of
+ * 16 MiB or more on a kernel that reclaims idle GPU memory itself.
  * When swap or RAM-backed zram is active, withhold swap credit whenever
  * physical MemAvailable drops below reserve / 8 (128 MiB at the 1 GiB floor).
  */
 #define HK_MEMORY_RESERVE_MIN        (UINT64_C(1) << 30)
 #define HK_MEMORY_CHECK_MIN          (UINT64_C(1) << 20)
+#define HK_MEMORY_CHECK_MIN_RECLAIM  (UINT64_C(16) << 20)
 #define HK_MEMORY_PHYSICAL_FLOOR_DIV 8u
 
 /* Return the smallest remaining hard memory limit in the calling process's
