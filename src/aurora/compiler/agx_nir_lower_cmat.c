@@ -435,8 +435,40 @@ permute_matrix(nir_builder *b, nir_def *value, struct cmat_layout from,
    return nir_vec(b, out, count);
 }
 
+/* How many bytes after the start of a matrix in memory the element in row
+ * `row`, column `col` is, or UINT32_MAX if that does not fit in 32 bits.
+ */
+static nir_def *
+matrix_offset_sat(nir_builder *b, nir_def *row, nir_def *col, nir_def *stride,
+                  unsigned ptr_elem_bytes, unsigned elem_bytes)
+{
+   const unsigned last = 15;
+   const nir_scalar s = nir_get_scalar(stride, 0);
+   if (nir_scalar_is_const(s) &&
+       nir_scalar_as_uint(s) <=
+          (UINT32_MAX - last * elem_bytes) / (last * ptr_elem_bytes)) {
+      return nir_iadd(
+         b, nir_imul_imm(b, row, nir_scalar_as_uint(s) * ptr_elem_bytes),
+         nir_imul_imm(b, col, elem_bytes));
+   }
+
+   /* A larger stride puts the same rows out of reach: all but the first. */
+   if (stride->bit_size > 32)
+      stride = nir_umin_imm(b, stride, 1ull << 32);
+   nir_def *offset = nir_iadd(
+      b,
+      nir_imul_imm(b, nir_imul(b, nir_u2u64(b, row), nir_u2u64(b, stride)),
+                   ptr_elem_bytes),
+      nir_imul_imm(b, nir_u2u64(b, col), elem_bytes));
+   return nir_u2u32(b, nir_umin_imm(b, offset, UINT32_MAX));
+}
+
 /* The memory of matrix element `element` of this lane, or of the one `skip`
  * elements after it along its row (a column, for a column-major layout).
+ *
+ * With robust_ssbo, its offset in the storage buffer saturates instead of
+ * wrapping 32 bits, which would bring an element that is out of bounds back
+ * into them: UINT32_MAX is out of the bounds of every buffer.
  */
 static nir_deref_instr *
 matrix_memory_at(nir_builder *b, nir_intrinsic_instr *intr, unsigned element,
@@ -456,40 +488,18 @@ matrix_memory_at(nir_builder *b, nir_intrinsic_instr *intr, unsigned element,
       glsl_get_vector_elements(ptr->type) * glsl_get_bit_size(ptr->type) / 8;
    const unsigned elem_bytes = glsl_base_type_bit_size(desc.element_type) / 8;
 
-   /* Storage-buffer bounded addresses carry a 32-bit byte offset; plain 32-bit
-    * row * stride * ptr_elem_bytes + col * elem_bytes + base arithmetic can
-    * wrap back into bounds for large strides or offsets. Compute the byte
-    * offset in 64 bits and saturate overflows to UINT32_MAX - (elem_bytes - 1),
-    * which always fails both load and store bounds checks. */
    if (robust_ssbo && bits == 32 && nir_deref_mode_is(ptr, nir_var_mem_ssbo)) {
-      nir_def *base32 = nir_deref_buffer_offset(b, 32, &ptr->def);
-      nir_def *base64 = nir_u2u64(b, base32);
-      nir_def *stride_src = intr->src[2].ssa;
-      nir_def *stride64 = nir_u2u64(b, stride_src);
-      nir_def *stride_ok =
-         stride_src->bit_size > 32
-            ? nir_ior(b, nir_ieq_imm(b, row, 0),
-                      nir_ule_imm(b, stride64, UINT32_MAX))
-            : nir_imm_true(b);
-      nir_def *row_bytes =
-         nir_imul_imm(b, nir_imul(b, nir_u2u64(b, row), stride64),
-                      ptr_elem_bytes);
-      nir_def *col_bytes =
-         nir_imul_imm(b, nir_u2u64(b, nir_iadd_imm(b, col, skip)), elem_bytes);
-      nir_def *delta64 = nir_iadd(b, row_bytes, col_bytes);
-      nir_def *total64 = nir_iadd(b, base64, delta64);
-      const uint32_t oob_off = UINT32_MAX - (elem_bytes - 1);
-      nir_def *in_u32 =
-         nir_iand(b, stride_ok, nir_ule_imm(b, total64, oob_off));
-      /* base32 <= oob_off holds for any valid storage-buffer binding offset,
-       * so oob_off - base32 does not underflow and lands at exactly oob_off
-       * after nir_lower_explicit_io adds base32 back. */
-      nir_def *delta32 =
-         nir_bcsel(b, in_u32, nir_u2u32(b, delta64),
-                   nir_isub(b, nir_imm_int(b, oob_off), base32));
+      nir_def *base = nir_deref_buffer_offset(b, 32, &ptr->def);
+      nir_def *offset =
+         nir_uadd_sat(b, base,
+                      matrix_offset_sat(b, row, col, intr->src[2].ssa,
+                                        ptr_elem_bytes, elem_bytes));
+      if (skip)
+         offset = nir_uadd_sat(b, offset, nir_imm_int(b, skip * elem_bytes));
+      /* nir_lower_explicit_io adds base back. */
       ptr = nir_build_deref_cast(b, &ptr->def, ptr->modes, glsl_uint8_t_type(),
                                  1);
-      ptr = nir_build_deref_ptr_as_array(b, ptr, delta32);
+      ptr = nir_build_deref_ptr_as_array(b, ptr, nir_isub(b, offset, base));
       return nir_build_deref_cast_with_alignment(
          b, &ptr->def, ptr->modes, glsl_scalar_type(desc.element_type), 0,
          elem_bytes, 0);
@@ -876,7 +886,8 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       const bool ssbo_robust = robust_ssbo && !in_bounds &&
                                nir_deref_mode_is(mem_ptr, nir_var_mem_ssbo);
       const enum gl_access_qualifier load_access =
-         in_bounds ? ACCESS_IN_BOUNDS : 0;
+         in_bounds ? ACCESS_IN_BOUNDS
+                   : ssbo_robust ? ACCESS_ROBUST_PER_COMPONENT : 0;
       nir_def *data = store ? load_matrix(b, intr->src[1]) : NULL;
       nir_def *values[8];
       unsigned count = desc.rows * desc.cols / 32;
@@ -903,14 +914,6 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
        */
       if (layout_from_table(desc))
          layout_run(matrix_layout(desc), row_major, &width, &component_step);
-      /* With robust storage buffer access, keep every SSBO load/store scalar
-       * in the matrix element type so nir_lower_explicit_io bounds-checks each
-       * element individually and never widens a 16-bit pair to a 32-bit word
-       * check across an odd 2-byte buffer end. */
-      if (ssbo_robust) {
-         width = 1;
-         component_step = 1;
-      }
       unsigned component_mask = (width - 1) * component_step;
       /* Where rows start 4-byte aligned, the seven columns a lane reads of a
        * row (below) are among the eight elements of four 32-bit words that
@@ -919,7 +922,8 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
        * (matrix_col). The lane's elements are then the low halves of the
        * words, or the high halves where its first column is odd, already in
        * the order of the operand registers: half the loads of the 16-bit
-       * loads below.
+       * loads below. Robust access checks elements, not words: a buffer may
+       * end within one.
        */
       if (!store && alternate && !ssbo_robust &&
           glsl_base_type_bit_size(desc.element_type) == 16 &&
@@ -961,11 +965,12 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
        * Neither reads outside the lane's seven columns. A store cannot
        * overlap its neighbours' columns and stays scalar.
        */
-      if (!store && alternate && !ssbo_robust) {
+      if (!store && alternate) {
          unsigned bytes = glsl_base_type_bit_size(desc.element_type) / 8;
          for (unsigned i = 0; i < count; i += 4) {
             for (unsigned half = 0; half < 2; ++half) {
-               nir_deref_instr *ptr = matrix_memory_at(b, intr, i, half * 3, false);
+               nir_deref_instr *ptr =
+                  matrix_memory_at(b, intr, i, half * 3, ssbo_robust);
                ptr = nir_build_deref_cast_with_alignment(
                   b, &ptr->def, ptr->modes,
                   glsl_vector_type(desc.element_type, 4), 0, bytes, 0);
@@ -986,13 +991,24 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
        * tiled16, widens FP8 elements from the halves of a word as well;
        * elsewhere they are widened one by one.
        */
-      const bool word = !store && width == 4 && run_align == 4 &&
+      const bool word = !store && width == 4 && run_align == 4 && !ssbo_robust &&
                         (desc.element_type == GLSL_TYPE_INT8 ||
                          desc.element_type == GLSL_TYPE_UINT8 ||
                          (is_float8(desc.element_type) && !tiled16));
       for (unsigned i = 0; i < count; ++i) {
          if (i & component_mask)
             continue;
+         if (store && ssbo_robust) {
+            /* The offsets nir_lower_explicit_io derives for the components of
+             * a vector store may wrap, unlike those of a load.
+             */
+            for (unsigned j = 0; j < width; ++j) {
+               nir_store_deref(b, matrix_memory_at(b, intr, i, j, true),
+                               nir_channel(b, data, i + j * component_step),
+                               ~0);
+            }
+            continue;
+         }
          nir_deref_instr *ptr = matrix_memory(b, intr, i, ssbo_robust);
          if (width > 1) {
             ptr = nir_build_deref_cast_with_alignment(b, &ptr->def, ptr->modes,

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <vector>
 #include <gtest/gtest.h>
 
 #include "agx_compiler.h"
@@ -350,7 +351,8 @@ TEST(AGX2Cmat, RobustSSBOSkipsWordPackingAndGuardsOverflow)
 {
    glsl_type_singleton_init_or_ref();
 
-   /* Robust mode: scalar 16-bit element loads + 64-bit offset overflow guard. */
+   /* Robust mode: loads of 16-bit elements, never of the 32-bit words that
+    * hold two of them, with each element's bounds checked by itself. */
    nir_shader *robust = build_cmat_ssbo_load_store_shader(
       16, 16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A, 32);
    ASSERT_TRUE(agx_nir_lower_cmat(robust, false, false, true, true));
@@ -368,8 +370,10 @@ TEST(AGX2Cmat, RobustSSBOSkipsWordPackingAndGuardsOverflow)
             if (intr->intrinsic == nir_intrinsic_load_deref) {
                nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
                if (nir_deref_mode_is(d, nir_var_mem_ssbo)) {
-                  EXPECT_EQ(intr->def.num_components, 1u);
+                  EXPECT_EQ(intr->def.num_components, 4u);
                   EXPECT_EQ(intr->def.bit_size, 16u);
+                  EXPECT_TRUE(nir_intrinsic_access(intr) &
+                              ACCESS_ROBUST_PER_COMPONENT);
                }
             }
          }
@@ -379,6 +383,8 @@ TEST(AGX2Cmat, RobustSSBOSkipsWordPackingAndGuardsOverflow)
 
    NIR_PASS(_, robust, nir_lower_explicit_io, nir_var_mem_ssbo,
             nir_address_format_64bit_bounded_global);
+   NIR_PASS(_, robust, nir_opt_copy_prop);
+   NIR_PASS(_, robust, nir_opt_dce);
    nir_validate_shader(robust, "after explicit io robust");
 
    unsigned bounded_loads = 0;
@@ -456,8 +462,9 @@ TEST(AGX2Cmat, RobustSSBOSkipsWordPackingAndGuardsOverflow)
 }
 
 /* Without the 16x16 GEMM (four 8x8 tiles), robust access still bounds-checks
- * each element: scalar 16-bit loads and stores behind the overflow guard. */
-TEST(AGX2Cmat, RobustSSBOTiled16LoadsScalar)
+ * each element: a pair of a row loads as one vector, whose components
+ * nir_lower_explicit_io checks, and stores are scalar. */
+TEST(AGX2Cmat, RobustSSBOTiled16ChecksElements)
 {
    glsl_type_singleton_init_or_ref();
 
@@ -484,7 +491,7 @@ TEST(AGX2Cmat, RobustSSBOTiled16LoadsScalar)
          }
       }
    }
-   EXPECT_EQ(deref_offsets, 16u);
+   EXPECT_EQ(deref_offsets, 12u);
    EXPECT_EQ(stores, 8u);
 
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
@@ -508,6 +515,317 @@ TEST(AGX2Cmat, RobustSSBOTiled16LoadsScalar)
    EXPECT_EQ(loads, 8u);
    ralloc_free(nir);
 
+   glsl_type_singleton_decref();
+}
+
+/* Where a matrix is in its storage buffer: the buffer's size, the offset of the
+ * matrix, and the stride in elements of the pointer's type.
+ */
+struct robust_place {
+   uint64_t size, offset, stride;
+};
+
+/* A load of a matrix from one storage buffer and its store to another */
+struct robust_copy {
+   struct glsl_cmat_description desc;
+   unsigned bytes; /* of an element */
+   enum glsl_matrix_layout layout;
+   nir_address_format format;
+};
+
+/* The buffers' addresses and the sizes of the types the pointers point to */
+static const uint64_t robust_base[2] = {0x100000000000ull, 0x200000000000ull};
+static const unsigned robust_ptr_bytes[2] = {4, 1};
+
+static nir_shader *
+build_robust_copy(const struct robust_copy *copy,
+                  const nir_shader_compiler_options *options)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options,
+                                                  "robust_copy");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_deref_instr *mat = nir_build_deref_var(
+      &b,
+      nir_local_variable_create(b.impl, glsl_cmat_type(&copy->desc), "mat"));
+   nir_def *ptr[2], *stride[2];
+   for (int i = 0; i < 2; ++i) {
+      nir_def *addr = nir_load_preamble(
+         &b, nir_address_format_num_components(copy->format),
+         nir_address_format_bit_size(copy->format), .base = i * 32);
+      nir_deref_instr *cast = nir_build_deref_cast(
+         &b, addr, nir_var_mem_ssbo,
+         robust_ptr_bytes[i] == 4 ? glsl_uint_type() : glsl_uint8_t_type(),
+         robust_ptr_bytes[i]);
+      ptr[i] = &cast->def;
+      stride[i] = nir_load_preamble(&b, 1, i ? 32 : 64, .base = i * 32 + 16);
+   }
+   nir_cmat_load(&b, &mat->def, ptr[0], stride[0],
+                 .matrix_layout = copy->layout);
+   nir_cmat_store(&b, ptr[1], &mat->def, stride[1],
+                  .matrix_layout = copy->layout);
+   return b.shader;
+}
+
+struct robust_constants {
+   const struct robust_place *place;
+   int lane;
+};
+
+/* Replace the places, and the lane when it is known, by constants */
+static bool
+fold_robust_constants(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct robust_constants *c = (const struct robust_constants *)data;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *value;
+   if (intr->intrinsic == nir_intrinsic_load_subgroup_invocation &&
+       c->lane >= 0) {
+      value = nir_imm_int(b, c->lane);
+   } else if (intr->intrinsic == nir_intrinsic_load_preamble) {
+      const unsigned i = nir_intrinsic_base(intr) / 32;
+      const struct robust_place *p = &c->place[i];
+      if (nir_intrinsic_base(intr) % 32) {
+         value = nir_imm_intN_t(b, p->stride, intr->def.bit_size);
+      } else if (intr->def.bit_size == 32) {
+         value =
+            nir_imm_ivec4(b, (uint32_t)robust_base[i], robust_base[i] >> 32,
+                          (uint32_t)p->size, (uint32_t)p->offset);
+      } else {
+         value = nir_vec4(b, nir_imm_int64(b, robust_base[i]),
+                          nir_imm_int64(b, p->size),
+                          nir_imm_int64(b, p->offset), nir_undef(b, 1, 64));
+      }
+   } else {
+      return false;
+   }
+   nir_def_replace(&intr->def, value);
+   return true;
+}
+
+/* An element a lane copies: how far into the buffers it is stored and, unless
+ * it is out of bounds there and so zero, loaded.
+ */
+struct robust_element {
+   uint64_t to, from;
+   bool loaded;
+};
+
+/* The elements lane `lane` copies. Every load and every store must be of one
+ * element, at a constant address.
+ */
+static std::vector<robust_element>
+robust_copy_of_lane(const nir_shader *lowered, const struct robust_copy *copy,
+                    const struct robust_place *place, int lane)
+{
+   struct robust_constants constants = {place, lane};
+   nir_shader *nir = nir_shader_clone(NULL, lowered);
+   nir_shader_intrinsics_pass(nir, fold_robust_constants,
+                              nir_metadata_control_flow, &constants);
+   nir_lower_vars_to_ssa(nir);
+   nir_lower_explicit_io(nir, nir_var_mem_ssbo, copy->format);
+   bool progress;
+   do {
+      progress = nir_opt_copy_prop(nir);
+      progress |= nir_opt_constant_folding(nir);
+      progress |= nir_opt_dead_cf(nir);
+      progress |= nir_opt_dce(nir);
+   } while (progress);
+
+   std::vector<robust_element> elements;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   EXPECT_TRUE(exec_list_is_singular(&impl->body)) << "a check is left";
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+         if (store->intrinsic != nir_intrinsic_store_global)
+            continue;
+         nir_scalar value = nir_scalar_resolved(store->src[0].ssa, 0);
+         EXPECT_EQ(store->src[0].ssa->num_components, 1u);
+         EXPECT_EQ(store->src[0].ssa->bit_size, copy->bytes * 8);
+         EXPECT_TRUE(nir_src_is_const(store->src[1]));
+         struct robust_element e = {};
+         e.to = nir_src_as_uint(store->src[1]) - robust_base[1];
+         if (nir_scalar_is_const(value)) {
+            EXPECT_EQ(nir_scalar_as_uint(value), 0u);
+         } else if (!nir_scalar_is_intrinsic(value)) {
+            ADD_FAILURE() << "not a copy";
+         } else {
+            nir_intrinsic_instr *load = nir_def_as_intrinsic(value.def);
+            EXPECT_EQ(load->def.num_components, 1u);
+            EXPECT_EQ(load->def.bit_size, copy->bytes * 8);
+            e.from = nir_src_as_uint(load->src[0]) - robust_base[0];
+            e.loaded = true;
+            if (load->intrinsic == nir_intrinsic_load_global_bounded) {
+               e.from += nir_src_as_uint(load->src[1]);
+               e.loaded = e.from + copy->bytes <= nir_src_as_uint(load->src[2]);
+            } else {
+               EXPECT_EQ(load->intrinsic, nir_intrinsic_load_global);
+            }
+         }
+         elements.push_back(e);
+      }
+   }
+   ralloc_free(nir);
+   return elements;
+}
+
+/* How far into its buffer element `minor` of row (column) `major` is. Offsets
+ * of 32 bits saturate.
+ */
+static uint64_t
+robust_offset(const struct robust_copy *copy, const struct robust_place *place,
+              unsigned i, unsigned major, unsigned minor)
+{
+   const bool saturate = nir_address_format_bit_size(copy->format) == 32;
+   if (saturate && major && place[i].stride > UINT32_MAX)
+      return UINT32_MAX;
+   const uint64_t offset = place[i].offset +
+                           major * place[i].stride * robust_ptr_bytes[i] +
+                           minor * copy->bytes;
+   return saturate ? MIN2(offset, (uint64_t)UINT32_MAX) : offset;
+}
+
+/* With robust access, exactly the elements in bounds are stored, and exactly
+ * those in bounds keep the value they have in memory, wherever the buffers end
+ * and however far past 32 bits offsets and strides point.
+ */
+TEST(AGX2Cmat, RobustSSBOAddressesEveryElement)
+{
+   glsl_type_singleton_init_or_ref();
+
+   static const struct {
+      unsigned size;
+      enum glsl_base_type type;
+      enum glsl_cmat_use use;
+      bool gemm16;
+   } matrices[] = {
+      {16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A, true},
+      {16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_B, true},
+      {16, GLSL_TYPE_FLOAT_E4M3FN, GLSL_CMAT_USE_A, true},
+      {16, GLSL_TYPE_INT8, GLSL_CMAT_USE_B, true},
+      {16, GLSL_TYPE_UINT8, GLSL_CMAT_USE_ACCUMULATOR, true},
+      {16, GLSL_TYPE_FLOAT, GLSL_CMAT_USE_ACCUMULATOR, true},
+      {16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A, false},
+      {16, GLSL_TYPE_FLOAT, GLSL_CMAT_USE_ACCUMULATOR, false},
+      {8, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_B, false},
+      {8, GLSL_TYPE_FLOAT, GLSL_CMAT_USE_ACCUMULATOR, false},
+   };
+   /* Of the load and of the store. Strides are per element of the pointer. */
+   static const struct robust_place places[][2] = {
+      /* The buffers end inside a run of elements. */
+      {{77, 0, 4}, {93, 0, 16}},
+      {{131, 4, 8}, {518, 260, 64}},
+      {{7 * 64 + 23, 8, 16}, {7 * 64 + 29, 12, 64}},
+      /* A matrix that is not aligned */
+      {{202, 3, 16}, {299, 101, 64}},
+      /* No buffer, and one smaller than an element of two bytes */
+      {{0, 0, 16}, {1, 0, 64}},
+      /* Every row at the same place, in bounds or not */
+      {{37, 0, 0}, {15, 16, 64}},
+      /* row * stride * size of the pointer's type wraps 32 bits. */
+      {{4096, 0, 0x40000001}, {4096, 0, 0xffffffff}},
+      {{4096, 64, 0x3ffffffe}, {4096, 128, 0x80000001}},
+      {{4096, 0, (1ull << 32) + 4}, {4096, 0, 0x10000001}},
+      {{4096, 0, (1ull << 62) + 4}, {0xffffffff, 0, 0x11111111}},
+      /* The offset of the matrix does, inside a run too. */
+      {{0xffffffff, 0xfffffff0, 16}, {0xffffffff, 0xfffffff4, 64}},
+      {{0xffffffff, 0xfffffffd, 16}, {0xffffffff, 0xfffffffb, 64}},
+      {{0xffffffff, 0xffffff00, 4}, {0xffffffff, 0xffffff01, 16}},
+      {{64, 0xffffffff, 4}, {64, 0xffffffff, 16}},
+   };
+   /* What some drivers keep whole must still be checked by the element. */
+   nir_shader_compiler_options whole = agx_nir_options;
+   whole.bounded_ssbo_loads_whole_access = true;
+
+   for (unsigned m = 0; m < ARRAY_SIZE(matrices) * 4; ++m) {
+      const auto &matrix = matrices[m / 4];
+      struct robust_copy copy = {};
+      copy.desc.rows = copy.desc.cols = matrix.size;
+      copy.desc.element_type = matrix.type;
+      copy.desc.scope = SCOPE_SUBGROUP;
+      copy.desc.use = matrix.use;
+      const unsigned bytes = glsl_base_type_bit_size(matrix.type) / 8;
+      copy.bytes = bytes;
+      copy.layout =
+         m & 1 ? GLSL_MATRIX_LAYOUT_COLUMN_MAJOR : GLSL_MATRIX_LAYOUT_ROW_MAJOR;
+      copy.format = m & 2 ? nir_address_format_64bit_bounded_global_64bit_offset
+                          : nir_address_format_64bit_bounded_global;
+      const unsigned per_lane = matrix.size * matrix.size / 32;
+
+      /* Which elements each lane copies, and in which order: rows of 64 bytes,
+       * all in bounds
+       */
+      const struct robust_place dense[2] = {{4096, 0, 16}, {4096, 0, 64}};
+      nir_shader *late = build_robust_copy(&copy, &whole);
+      ASSERT_TRUE(agx_nir_lower_cmat(late, true, false, matrix.gemm16, true));
+      std::vector<robust_element> elements[32];
+      unsigned seen[16][16] = {};
+      for (unsigned lane = 0; lane < 32; ++lane) {
+         elements[lane] = robust_copy_of_lane(late, &copy, dense, lane);
+         ASSERT_EQ(elements[lane].size(), per_lane);
+         for (const robust_element &e : elements[lane]) {
+            ASSERT_EQ(e.from, e.to);
+            ASSERT_LT(e.from / 64, matrix.size);
+            ASSERT_LT(e.from % 64 / bytes, matrix.size);
+            ++seen[e.from / 64][e.from % 64 / bytes];
+         }
+      }
+      for (unsigned i = 0; i < matrix.size * matrix.size; ++i)
+         ASSERT_EQ(seen[i / matrix.size][i % matrix.size], 1u);
+
+      for (unsigned p = 0; p < ARRAY_SIZE(places) * 2; ++p) {
+         const struct robust_place *place = places[p / 2];
+         SCOPED_TRACE(testing::Message()
+                      << matrix.size << "x" << matrix.size << " "
+                      << glsl_get_type_name(glsl_scalar_type(matrix.type))
+                      << " use " << matrix.use << " gemm16 " << matrix.gemm16
+                      << " layout " << copy.layout << " format " << copy.format
+                      << " place " << p / 2 << (p & 1 ? " late" : " early"));
+
+         /* Constants the lowering of the matrix sees, or does not */
+         nir_shader *lowered = late;
+         if (!(p & 1)) {
+            struct robust_constants constants = {place, -1};
+            lowered = build_robust_copy(&copy, &agx_nir_options);
+            nir_shader_intrinsics_pass(lowered, fold_robust_constants,
+                                       nir_metadata_control_flow, &constants);
+            ASSERT_TRUE(
+               agx_nir_lower_cmat(lowered, true, false, matrix.gemm16, true));
+         }
+
+         for (unsigned lane = 0; lane < 32; ++lane) {
+            const std::vector<robust_element> got =
+               robust_copy_of_lane(lowered, &copy, place, lane);
+            unsigned n = 0;
+            for (const robust_element &e : elements[lane]) {
+               const unsigned major = e.from / 64, minor = e.from % 64 / bytes;
+               const uint64_t from =
+                  robust_offset(&copy, place, 0, major, minor);
+               const uint64_t to = robust_offset(&copy, place, 1, major, minor);
+               if (to + bytes > place[1].size)
+                  continue;
+               ASSERT_LT(n, got.size()) << "lane " << lane;
+               EXPECT_EQ(got[n].to, to) << "lane " << lane;
+               EXPECT_EQ(got[n].loaded, from + bytes <= place[0].size)
+                  << "lane " << lane;
+               if (got[n].loaded) {
+                  EXPECT_EQ(got[n].from, from) << "lane " << lane;
+               }
+               ++n;
+            }
+            ASSERT_EQ(got.size(), n) << "lane " << lane;
+         }
+         if (lowered != late)
+            ralloc_free(lowered);
+      }
+      ralloc_free(late);
+   }
    glsl_type_singleton_decref();
 }
 
