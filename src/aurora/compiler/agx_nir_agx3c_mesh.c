@@ -1127,7 +1127,11 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
          layout.bytes += marks;
       }
    }
-   unsigned physical_threads=MAX2(threads,MIN2(layout.export_vertices,32));
+   /* SIMD group 0 exports with one lane per vertex and index word of a
+    * 32-wide batch, so give it enough lanes for the larger, as on G17P. */
+   const unsigned export_lanes = MAX2(layout.export_vertices,
+      DIV_ROUND_UP(prim_vertices(s) * s->info.mesh.max_primitives_out, 4));
+   unsigned physical_threads=MAX2(threads,MIN2(export_lanes,32));
    bool counts=false;
    nir_foreach_function_impl(impl,s) {
       nir_foreach_block(block,impl) {
