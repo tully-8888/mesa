@@ -64,6 +64,8 @@
 #include <sys/sysinfo.h>
 #endif
 
+#define VIRTGPU_PCI_VENDOR_ID 0x1af4
+
 static uint32_t
 hk_get_vk_version()
 {
@@ -2554,6 +2556,22 @@ hk_init_memory_types(struct hk_physical_device *pdev, uint32_t sysmem_heap_idx)
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
 }
 
+/* The GPU itself is a platform device. In a VM it is a virtio-gpu, which muvm
+ * and libkrun put on virtio-mmio, so also on the platform bus, and QEMU on PCI.
+ */
+static bool
+hk_drm_bus_supported(const drmDevice *device)
+{
+   switch (device->bustype) {
+   case DRM_BUS_PLATFORM:
+      return true;
+   case DRM_BUS_PCI:
+      return device->deviceinfo.pci->vendor_id == VIRTGPU_PCI_VENDOR_ID;
+   default:
+      return false;
+   }
+}
+
 VkResult
 hk_create_drm_physical_device(struct vk_instance *_instance,
                               drmDevicePtr drm_device,
@@ -2563,7 +2581,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    VkResult result;
 
    if (!(drm_device->available_nodes & (1 << DRM_NODE_RENDER)) ||
-       drm_device->bustype != DRM_BUS_PLATFORM)
+       !hk_drm_bus_supported(drm_device))
       return VK_ERROR_INCOMPATIBLE_DRIVER;
 
    const char *path = drm_device->nodes[DRM_NODE_RENDER];
