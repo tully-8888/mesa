@@ -1661,12 +1661,12 @@ namespace {
 
 /* Lowers a 16x16 row-major load of an A operand from shared memory, through
  * the pointer `point` builds from a variable of the type, and expects two
- * loads of `bits` with exactly the alignment `align`. */
+ * loads of elements with exactly the alignment `align`. */
 template <typename F>
 static void
 expect_shared_loads(const char *name, const struct glsl_type *type,
                     enum glsl_base_type element, unsigned stride,
-                    unsigned bits, unsigned align, F point)
+                    unsigned align, F point)
 {
    SCOPED_TRACE(name);
    nir_builder b = cmat16_builder();
@@ -1678,6 +1678,7 @@ expect_shared_loads(const char *name, const struct glsl_type *type,
    ASSERT_TRUE(agx_nir_lower_cmat(b.shader, true, false, true, false));
    nir_validate_shader(b.shader, "after agx_nir_lower_cmat shared");
 
+   const unsigned element_bits = glsl_base_type_bit_size(element);
    unsigned loads = 0;
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr(instr, block) {
@@ -1690,7 +1691,7 @@ expect_shared_loads(const char *name, const struct glsl_type *type,
          if (!nir_deref_mode_is(deref, nir_var_mem_shared))
             continue;
          ++loads;
-         EXPECT_EQ(intr->def.bit_size, bits);
+         EXPECT_EQ(intr->def.bit_size, element_bits);
          ASSERT_EQ(deref->deref_type, nir_deref_type_cast);
          EXPECT_EQ(deref->cast.align_mul, align);
          EXPECT_EQ(deref->cast.align_offset, 0u);
@@ -1698,17 +1699,16 @@ expect_shared_loads(const char *name, const struct glsl_type *type,
    }
    EXPECT_EQ(loads, 2u);
    /* The variable is aligned to what the loads take, and only then. */
-   const unsigned element_bytes = glsl_base_type_bit_size(element) / 8;
-   EXPECT_EQ(var->data.alignment, align > element_bytes ? align : 0u);
+   EXPECT_EQ(var->data.alignment, align > element_bits / 8 ? align : 0u);
    ralloc_free(b.shader);
 }
 
 } /* namespace */
 
 /* Where a shared array starts is up to the driver, so one that matrices are
- * loaded from in words is aligned to them. That needs every step from the
- * variable to the matrix to be a multiple of a word; else the loads are of
- * elements and claim no more than their alignment. */
+ * loaded from is aligned to a word. That needs every step from the variable to
+ * the matrix to be a multiple of a word; else the loads claim no more than the
+ * alignment of an element. */
 TEST(AGX3Cmat, SharedLoadsClaimOnlyKnownAlignment)
 {
    glsl_type_singleton_init_or_ref();
@@ -1727,25 +1727,20 @@ TEST(AGX3Cmat, SharedLoadsClaimOnlyKnownAlignment)
       return nir_imul_imm(b, nir_load_local_invocation_index(b), factor);
    };
 
-   expect_shared_loads("array", glsl_array_type(i8, 256, 0), GLSL_TYPE_INT8,
-                       16, 32, 4, [&](nir_builder *b, nir_deref_instr *d) {
-                          return at(b, d, 0);
-                       });
-   expect_shared_loads("array, offset 1", glsl_array_type(i8, 257, 0),
-                       GLSL_TYPE_INT8, 16, 8, 1,
-                       [&](nir_builder *b, nir_deref_instr *d) {
-                          return at(b, d, 1);
-                       });
-   expect_shared_loads("array, stride 17", glsl_array_type(i8, 272, 0),
-                       GLSL_TYPE_INT8, 17, 8, 1,
-                       [&](nir_builder *b, nir_deref_instr *d) {
-                          return at(b, d, 0);
-                       });
+   expect_shared_loads(
+      "array", glsl_array_type(i8, 256, 0), GLSL_TYPE_INT8, 16, 4,
+      [&](nir_builder *b, nir_deref_instr *d) { return at(b, d, 0); });
+   expect_shared_loads(
+      "array, offset 1", glsl_array_type(i8, 257, 0), GLSL_TYPE_INT8, 16, 1,
+      [&](nir_builder *b, nir_deref_instr *d) { return at(b, d, 1); });
+   expect_shared_loads(
+      "array, stride 17", glsl_array_type(i8, 272, 0), GLSL_TYPE_INT8, 17, 1,
+      [&](nir_builder *b, nir_deref_instr *d) { return at(b, d, 0); });
    for (unsigned factor = 1; factor <= 16; factor *= 16) {
       const bool known = factor == 16;
       expect_shared_loads(known ? "array[16 * x]" : "array[x]",
                           glsl_array_type(i8, 1024, 0), GLSL_TYPE_INT8, 16,
-                          known ? 32 : 8, known ? 4 : 1,
+                          known ? 4 : 1,
                           [&](nir_builder *b, nir_deref_instr *d) {
                              return nir_build_deref_array(
                                 b, d, dynamic(b, factor));
@@ -1755,18 +1750,18 @@ TEST(AGX3Cmat, SharedLoadsClaimOnlyKnownAlignment)
    /* uint8_t tiles[2][257]: tiles[1] starts at byte 257. */
    const struct glsl_type *odd =
       glsl_array_type(glsl_array_type(u8, 257, 0), 2, 0);
-   expect_shared_loads("tiles[1][0] of [2][257]", odd, GLSL_TYPE_UINT8, 16, 8,
-                       1, tile(1, 0));
-   expect_shared_loads("tiles[0][0] of [2][257]", odd, GLSL_TYPE_UINT8, 16, 32,
-                       4, tile(0, 0));
-   expect_shared_loads("tiles[x][0] of [2][257]", odd, GLSL_TYPE_UINT8, 16, 8,
-                       1, [&](nir_builder *b, nir_deref_instr *d) {
+   expect_shared_loads("tiles[1][0] of [2][257]", odd, GLSL_TYPE_UINT8, 16, 1,
+                       tile(1, 0));
+   expect_shared_loads("tiles[0][0] of [2][257]", odd, GLSL_TYPE_UINT8, 16, 4,
+                       tile(0, 0));
+   expect_shared_loads("tiles[x][0] of [2][257]", odd, GLSL_TYPE_UINT8, 16, 1,
+                       [&](nir_builder *b, nir_deref_instr *d) {
                           return at(b, nir_build_deref_array(b, d, dynamic(b, 1)),
                                     0);
                        });
    expect_shared_loads("tiles[x][0] of [2][260]",
                        glsl_array_type(glsl_array_type(u8, 260, 0), 2, 0),
-                       GLSL_TYPE_UINT8, 16, 32, 4,
+                       GLSL_TYPE_UINT8, 16, 4,
                        [&](nir_builder *b, nir_deref_instr *d) {
                           return at(b, nir_build_deref_array(b, d, dynamic(b, 1)),
                                     0);
@@ -1778,7 +1773,7 @@ TEST(AGX3Cmat, SharedLoadsClaimOnlyKnownAlignment)
       glsl_struct_field(glsl_array_type(i8, 256, 0), "data"),
    };
    expect_shared_loads("struct member", glsl_struct_type(fields, 2, "s", false),
-                       GLSL_TYPE_INT8, 16, 8, 1,
+                       GLSL_TYPE_INT8, 16, 1,
                        [&](nir_builder *b, nir_deref_instr *d) {
                           return at(b, nir_build_deref_struct(b, d, 1), 0);
                        });
@@ -1787,9 +1782,9 @@ TEST(AGX3Cmat, SharedLoadsClaimOnlyKnownAlignment)
    const struct glsl_type *f16_tiles =
       glsl_array_type(glsl_array_type(glsl_float16_t_type(), 257, 0), 2, 0);
    expect_shared_loads("float16_t tiles[1][0]", f16_tiles, GLSL_TYPE_FLOAT16,
-                       16, 16, 2, tile(1, 0));
+                       16, 2, tile(1, 0));
    expect_shared_loads("float16_t tiles[0][0]", f16_tiles, GLSL_TYPE_FLOAT16,
-                       16, 16, 4, tile(0, 0));
+                       16, 4, tile(0, 0));
 
    glsl_type_singleton_decref();
 }

@@ -987,13 +987,14 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          b->shader, intr, glsl_base_type_bit_size(desc.element_type) / 8, width);
       /* Four INT8 elements are loaded as the word they are: that is how the
        * GEMM takes its operands (pack_8x8_to_2x32), so where they are in order
-       * the unpacking folds away against the packing. AGX3C, the one without
-       * tiled16, widens FP8 elements from the halves of a word as well;
-       * elsewhere they are widened one by one.
+       * the unpacking folds away against the packing. Shared INT8 loads
+       * already come packed (agx_opt_pack_loaded_bytes), without shifting
+       * their byte offsets. AGX3C widens FP8 from halves of a word.
        */
       const bool word = !store && width == 4 && run_align == 4 && !ssbo_robust &&
-                        (desc.element_type == GLSL_TYPE_INT8 ||
-                         desc.element_type == GLSL_TYPE_UINT8 ||
+                        (((desc.element_type == GLSL_TYPE_INT8 ||
+                           desc.element_type == GLSL_TYPE_UINT8) &&
+                          !nir_deref_mode_may_be(mem_ptr, nir_var_mem_shared)) ||
                          (is_float8(desc.element_type) && !tiled16));
       for (unsigned i = 0; i < count; ++i) {
          if (i & component_mask)
