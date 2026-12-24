@@ -5,6 +5,7 @@
 
 #include "agx_device_virtio.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <sys/mman.h>
 
@@ -23,6 +24,20 @@ agx_virtio_simple_ioctl(struct agx_device *dev, unsigned cmd, void *_req)
    struct vdrm_device *vdrm = dev->vdrm;
    unsigned req_len = sizeof(struct asahi_ccmd_ioctl_simple_req);
    unsigned rsp_len = sizeof(struct asahi_ccmd_ioctl_simple_rsp);
+
+   /* virglrenderer has timelines for LOW and MEDIUM queues only. Asked for a
+    * higher class it fails the whole context, not just the request, and
+    * vdrm_host_sync() then waits forever. Refuse the queue here, as the kernel
+    * does for a caller without the privilege, so that callers can fall back.
+    */
+   if (_IOC_NR(cmd) == _IOC_NR(DRM_IOCTL_ASAHI_QUEUE_CREATE)) {
+      const struct drm_asahi_queue_create *create = _req;
+
+      if (create->priority > DRM_ASAHI_PRIORITY_MEDIUM) {
+         errno = EACCES;
+         return -1;
+      }
+   }
 
    req_len += _IOC_SIZE(cmd);
    if (cmd & IOC_OUT)

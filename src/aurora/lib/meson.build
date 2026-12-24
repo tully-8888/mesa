@@ -338,6 +338,25 @@ if with_tests
     ),
     suite : ['asahi'],
   )
+  if asahi_lib_has_virtio
+    test(
+      'asahi-virtio-queue-priority',
+      executable(
+        'asahi-virtio-queue-priority',
+        files('tests/test-virtio-queue-priority.c'),
+        include_directories : [
+          inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+        ],
+        dependencies : [
+          idep_nir, idep_mesautil, idep_libagx, idep_agx_pack, dep_libdrm,
+        ],
+        link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
+        c_args : [c_msvc_compat_args],
+        gnu_symbol_visibility : 'hidden',
+      ),
+      suite : ['asahi'],
+    )
+  endif
   test(
     'asahi-i386-layout',
     executable(
