@@ -5098,6 +5098,8 @@ struct hk_scalar_store_if {
    nir_def *addr;
    nir_def *val;
    struct m5_bounded_offset offset;
+   /* The part of offset.constant that saturating adds put on top. */
+   uint32_t sat_const;
    unsigned bit_size;
    enum gl_access_qualifier access;
 };
@@ -5184,6 +5186,25 @@ hk_instr_hoistable_for_store_merge(const nir_instr *instr, bool from_then)
    }
 }
 
+/* An element of a robust matrix is at a + (x - a): x saturates, a is where the
+ * application's pointer points. Return x for such an offset.
+ */
+static nir_scalar
+hk_strip_rebased_offset(nir_scalar s)
+{
+   for (unsigned i = 0; i < 2 && is_op(s, nir_op_iadd); i++) {
+      nir_scalar a = nir_scalar_chase_alu_src(s, i);
+      nir_scalar diff = nir_scalar_chase_alu_src(s, 1 - i);
+      for (unsigned j = 0; j < 2 && is_op(diff, nir_op_iadd); j++) {
+         nir_scalar neg = nir_scalar_chase_alu_src(diff, j);
+         if (is_op(neg, nir_op_ineg) &&
+             nir_scalar_equal(nir_scalar_chase_alu_src(neg, 0), a))
+            return nir_scalar_chase_alu_src(diff, 1 - j);
+      }
+   }
+   return s;
+}
+
 static bool
 hk_match_bounded_scalar_store_if(nir_if *nif, struct hk_scalar_store_if *out)
 {
@@ -5237,10 +5258,13 @@ hk_match_bounded_scalar_store_if(nir_if *nif, struct hk_scalar_store_if *out)
       return false;
 
    struct m5_bounded_offset off;
+   uint32_t sat_const = 0;
    if (has_const) {
       off = (struct m5_bounded_offset){.constant = const_off, .valid = true};
    } else {
-      off = m5_bounded_offset(addr_off, 12);
+      nir_scalar unsat;
+      off = m5_peel_uadd_sat_offset(hk_strip_rebased_offset(addr_off), 12,
+                                    &unsat, &sat_const);
       if (!off.valid)
          return false;
    }
@@ -5331,6 +5355,7 @@ hk_match_bounded_scalar_store_if(nir_if *nif, struct hk_scalar_store_if *out)
       .addr = st->src[1].ssa,
       .val = val,
       .offset = off,
+      .sat_const = sat_const,
       .bit_size = bit_size,
       .access = access,
    };
@@ -5400,6 +5425,14 @@ hk_merge_bounded_scalar_stores_cf_list(struct exec_list *cf_list)
              !m5_bounded_offset_same_terms(&cand.offset, &run[0].offset) ||
              run[count - 1].offset.constant > UINT32_MAX - elem_B ||
              cand.offset.constant != run[count - 1].offset.constant + elem_B)
+            break;
+         /* On the fast path, nothing from off0 to off0 + total_B wraps or
+          * saturates. Before its saturating adds, cand's offset is
+          * off0 + count * elem_B - cand.sat_const. If that is not negative, it
+          * did not wrap and cand is exactly at off0 + count * elem_B. off0 is
+          * at least run[0].sat_const.
+          */
+         if (cand.sat_const > run[0].sat_const + count * elem_B)
             break;
          between[count] = mid;
          run[count++] = cand;
@@ -5474,8 +5507,8 @@ hk_merge_bounded_scalar_stores_cf_list(struct exec_list *cf_list)
  * blocks (e.g. from robust SSBO stores that could not be pre-vectorized due to
  * 4-byte alignment or deferred sparse store guards) into a single fast-path
  * vector store guarded by `off0 < usub_sat(bound, total_B - 1)`, keeping the
- * original scalar checks in the else branch so arbitrary wrap and partial-tail
- * robustness2 semantics remain bit-exact. */
+ * original scalar checks in the else branch so arbitrary wrap, saturation and
+ * partial-tail robustness2 semantics remain bit-exact. */
 bool
 hk_nir_merge_bounded_scalar_stores(nir_shader *nir)
 {

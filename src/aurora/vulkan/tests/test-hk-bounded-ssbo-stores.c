@@ -756,6 +756,151 @@ test_merge_bounded_scalar_stores_with_readonly_and_then_alu(void)
    ralloc_free(b2.shader);
 }
 
+#define SAT_STORES 4
+
+/* The offsets and values that a shader stores for one offset and bound. */
+struct sat_store_result {
+   unsigned count;
+   uint32_t offset[2 * SAT_STORES], value[2 * SAT_STORES];
+};
+
+static struct sat_store_result
+run_saturating_stores(const nir_shader *nir, uint32_t x, uint32_t bound)
+{
+   nir_shader *ev = nir_shader_clone(NULL, nir);
+   nir_function_impl *impl = nir_shader_get_entrypoint(ev);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic != nir_intrinsic_load_preamble)
+            continue;
+         const unsigned base = nir_intrinsic_base(in);
+         nir_def_replace(&in->def, nir_imm_int(&b, base == 4    ? bound
+                                                   : base == 8  ? x
+                                                   : base == 10 ? 0x5eadbeef
+                                                                : 0));
+      }
+   }
+
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, ev, nir_opt_constant_folding);
+      NIR_PASS(progress, ev, nir_opt_copy_prop);
+      NIR_PASS(progress, ev, nir_opt_algebraic);
+      NIR_PASS(progress, ev, nir_opt_dce);
+      NIR_PASS(progress, ev, nir_opt_dead_cf);
+   } while (progress);
+
+   struct sat_store_result r = {0};
+   nir_foreach_block(block, impl) {
+      nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
+      CHECK(!prev || prev->type != nir_cf_node_if);
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic != nir_intrinsic_store_global)
+            continue;
+         const uint64_t addr = nir_src_as_uint(in->src[1]);
+         for (unsigned c = 0; c < in->num_components; c++) {
+            CHECK(r.count < ARRAY_SIZE(r.offset));
+            const uint64_t offset = addr + c * in->src[0].ssa->bit_size / 8;
+            CHECK(offset + in->src[0].ssa->bit_size / 8 <= bound);
+            r.offset[r.count] = offset;
+            r.value[r.count++] = nir_src_comp_as_uint(in->src[0], c);
+         }
+      }
+   }
+   ralloc_free(ev);
+   return r;
+}
+
+static void
+test_merge_saturating_scalar_stores(void)
+{
+   /* Offsets of the stores: x + wrap, then a saturating add of sat, in units of
+    * the stored size.
+    */
+   static const struct {
+      int wrap[SAT_STORES], sat[SAT_STORES];
+      unsigned vectors;
+   } runs[] = {
+      {{0, 0, 0, 0}, {0, 1, 2, 3}, 1},
+      {{0, 0, 0, 0}, {5, 6, 7, 8}, 1},
+      {{0, 1, 0, 1}, {0, 0, 2, 2}, 1},
+      {{0, 2, 3, 4}, {1, 0, 0, 0}, 1},
+      /* x + 3 may wrap where x + 4 saturates: the first store stays alone. */
+      {{3, 0, 3, 0}, {0, 4, 2, 6}, 1},
+      {{4, 3, 2, 1}, {0, 2, 4, 6}, 0},
+      /* x - 2 may wrap to a large offset. */
+      {{0, -2, 2, 3}, {0, 3, 0, 0}, 1},
+      /* Not consecutive. */
+      {{0, 0, 0, 0}, {0, 2, 4, 6}, 0},
+   };
+
+   for (unsigned i = 0; i < 2 * ARRAY_SIZE(runs); i++) {
+      /* Then again at base + (offset - base). */
+      const bool rebase = i >= ARRAY_SIZE(runs);
+      const unsigned run = i % ARRAY_SIZE(runs);
+      for (unsigned size = 1; size <= 4; size *= 2) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "merge_saturating_stores");
+         nir_def *desc = make_ssbo_desc(&b, 0);
+         nir_def *base = nir_pack_64_2x32(&b, nir_trim_vector(&b, desc, 2));
+         nir_def *bound = nir_channel(&b, desc, 2);
+         nir_def *x = nir_load_preamble(&b, 1, 32, .base = 8);
+         nir_def *y = nir_load_preamble(&b, 1, 32, .base = 10);
+         nir_def *limit =
+            size > 1 ? nir_usub_sat(&b, bound, nir_imm_int(&b, size - 1))
+                     : bound;
+         for (unsigned k = 0; k < SAT_STORES; k++) {
+            nir_def *offset =
+               nir_iadd_imm(&b, x, runs[run].wrap[k] * (int)size);
+            if (runs[run].sat[k])
+               offset = nir_uadd_sat(&b, offset,
+                                     nir_imm_int(&b, runs[run].sat[k] * size));
+            if (rebase)
+               offset = nir_iadd(&b, y, nir_iadd(&b, offset, nir_ineg(&b, y)));
+            nir_push_if(&b, nir_ult(&b, offset, limit));
+            nir_store_global(&b, nir_imm_intN_t(&b, 0x21 + k, size * 8),
+                             nir_iadd(&b, base, nir_u2u64(&b, offset)),
+                             .write_mask = 1, .align_mul = size);
+            nir_pop_if(&b, NULL);
+         }
+
+         nir_shader *scalar = nir_shader_clone(NULL, b.shader);
+         bool progress = false;
+         NIR_PASS(progress, b.shader, hk_nir_merge_bounded_scalar_stores);
+         nir_validate_shader(b.shader, "after merge_saturating_stores");
+         CHECK(count_stores(b.shader).store_global_vec == runs[run].vectors);
+         CHECK(progress == (runs[run].vectors != 0));
+
+         static const uint32_t bounds[] = {
+            0, 1, 4, 15, 16, 17, 64, 0x7ffffff0, 0xfffffff0, UINT32_MAX,
+         };
+         for (unsigned n = 0; n < ARRAY_SIZE(bounds); n++) {
+            for (int d = -40; d <= 40; d++) {
+               for (unsigned at_bound = 0; at_bound < 2; at_bound++) {
+                  const uint32_t at =
+                     (at_bound ? bounds[n] : 0) + d * (int)size;
+                  struct sat_store_result want =
+                     run_saturating_stores(scalar, at, bounds[n]);
+                  struct sat_store_result got =
+                     run_saturating_stores(b.shader, at, bounds[n]);
+                  CHECK(!memcmp(&want, &got, sizeof(got)));
+               }
+            }
+         }
+         ralloc_free(scalar);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -768,6 +913,7 @@ main(void)
    test_merge_bounded_scalar_stores();
    test_robust2_coalesced_vector_stores_shared_tail();
    test_merge_bounded_scalar_stores_with_readonly_and_then_alu();
+   test_merge_saturating_scalar_stores();
    glsl_type_singleton_decref();
    return 0;
 }
