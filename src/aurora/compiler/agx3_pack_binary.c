@@ -6432,6 +6432,104 @@ agx3_emit_normflt(struct util_dynarray *emission, enum agx_isa_encoding enc,
 }
 
 /*
+ * `packhfp8`: convert two floats to the FP8 bytes of a 16-bit register. Each
+ * lane is an fp32 or fp16 register or a minifloat immediate.
+ */
+static bool
+agx3_emit_packfp8(struct util_dynarray *emission, enum agx_isa_encoding enc,
+                  const agx_instr *I, uint16_t wait_mask)
+{
+   /* The format carries the FP8 saturation; I->saturate clamps to [0, 1]. */
+   if (I->nr_dests != 1 || I->nr_srcs != 2 || I->saturate)
+      return false;
+
+   const agx_index dest = I->dest[0];
+   if (!agx3_src_is_register(dest) || dest.memory ||
+       dest.size != AGX_SIZE_16 || agx_channels(dest) != 1)
+      return false;
+
+   struct agx3_packfp8_desc d = {
+      .dest = dest.value,
+      .format = I->fp8_format == AGX_FP8_FORMAT_E4M3 ||
+                      I->fp8_format == AGX_FP8_FORMAT_E4M3_SATFN
+                   ? AGX3_FP8_E4M3
+                   : AGX3_FP8_E5M2,
+      .saturate = I->fp8_format == AGX_FP8_FORMAT_E4M3_SATFN ||
+                  I->fp8_format == AGX_FP8_FORMAT_E5M2_SATFN,
+      .wait_mask = wait_mask,
+   };
+
+   for (unsigned i = 0; i < 2; ++i) {
+      const agx_index src = I->src[i];
+      if (agx3_src_is_register(src)) {
+         if (src.memory || agx_channels(src) != 1 ||
+             (src.size != AGX_SIZE_16 && src.size != AGX_SIZE_32))
+            return false;
+         d.src[i] = (struct agx3_fltnorm_src){
+            .kind = AGX3_FLTNORM_SRC_REGISTER,
+            .value = src.value,
+            .kill = src.discard,
+            .abs = src.abs,
+            .neg = src.neg,
+            .is_f16 = src.size == AGX_SIZE_16,
+         };
+      } else if (src.type == AGX_INDEX_IMMEDIATE) {
+         d.src[i] = (struct agx3_fltnorm_src){
+            .kind = AGX3_FLTNORM_SRC_IMMEDIATE,
+            .value = src.value,
+            .abs = src.abs,
+            .neg = src.neg,
+         };
+      } else {
+         return false;
+      }
+   }
+
+   uint8_t bytes[AGX3_FLTNORM_MAX_LENGTH];
+   uint8_t len = 0;
+   return agx3_packfp8_encode(enc, &d, bytes, &len) &&
+          agx3_append(emission, bytes, len);
+}
+
+/*
+ * `unpackhfp8`: convert the FP8 bytes of a 16-bit register to two fp32 or
+ * bfloat16 lanes.
+ */
+static bool
+agx3_emit_unpackfp8(struct util_dynarray *emission, enum agx_isa_encoding enc,
+                    const agx_instr *I, uint16_t wait_mask)
+{
+   if (I->nr_dests != 1 || I->nr_srcs != 1 || I->saturate ||
+       I->fp8_format > AGX_FP8_FORMAT_E5M2)
+      return false;
+
+   const agx_index dest = I->dest[0], src = I->src[0];
+   if (!agx3_src_is_register(dest) || dest.memory ||
+       (dest.size != AGX_SIZE_16 && dest.size != AGX_SIZE_32) ||
+       agx_channels(dest) != 2)
+      return false;
+   if (!agx3_src_is_register(src) || src.memory || src.abs || src.neg ||
+       src.size != AGX_SIZE_16 || agx_channels(src) != 1)
+      return false;
+
+   const struct agx3_unpackfp8_desc d = {
+      .dest = dest.value,
+      .dest_bf16 = dest.size == AGX_SIZE_16,
+      .dest_hint = true,
+      .src = src.value,
+      .src_kill = src.discard,
+      .format = I->fp8_format == AGX_FP8_FORMAT_E4M3 ? AGX3_FP8_E4M3
+                                                     : AGX3_FP8_E5M2,
+      .wait_mask = wait_mask,
+   };
+
+   uint8_t bytes[AGX3_FLTNORM_MAX_LENGTH];
+   uint8_t len = 0;
+   return agx3_unpackfp8_encode(enc, &d, bytes, &len) &&
+          agx3_append(emission, bytes, len);
+}
+
+/*
  * Pixel writeout barriers: wait_pix -> pixwait, signal_pix -> pixrel.
  *
  * The IR carries the writeout-class bitmask in `writeout`, which is the same
@@ -19724,6 +19822,16 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          if (I->op == AGX_OPCODE_NORMFLT_AGX3) {
             if (!agx3_emit_normflt(emission, enc, ctx->key->dev.emit_agx3d, I,
                                    wait))
+               AGX3_REFUSE(I);
+            continue;
+         }
+
+         if (I->op == AGX_OPCODE_PACKFP8_AGX3 ||
+             I->op == AGX_OPCODE_UNPACKFP8_AGX3) {
+            if (ctx->key->dev.emit_agx3d ||
+                !(I->op == AGX_OPCODE_PACKFP8_AGX3
+                     ? agx3_emit_packfp8(emission, enc, I, wait)
+                     : agx3_emit_unpackfp8(emission, enc, I, wait)))
                AGX3_REFUSE(I);
             continue;
          }

@@ -13179,6 +13179,159 @@ TEST_F(AGX3PackBinary, G17PColourPackingReadsHalfRegisters)
    pack(b, false);
 }
 
+/* packhfp8 and unpackhfp8 convert between two floats and the FP8 bytes of a
+ * 16-bit register. Only AGX3C has them. */
+TEST_F(AGX3PackBinary, G17CFloat8Conversions)
+{
+   const auto expect = [&](agx_builder *b, std::vector<uint8_t> bytes) {
+      const uint8_t stop[] = {14, 0, 0, 0};
+      append(bytes, stop, sizeof(stop));
+      EXPECT_EQ(pack(b), bytes);
+   };
+   const agx_index h8 = agx_register(8, AGX_SIZE_16);
+   const agx_index r16 = agx_register(16, AGX_SIZE_32);
+   const agx_index r18 = agx_register(18, AGX_SIZE_32);
+
+   const struct {
+      enum agx_fp8_format format;
+      uint8_t byte10, byte11;
+   } packs[] = {
+      {AGX_FP8_FORMAT_E4M3, 0x50, 0x00},
+      {AGX_FP8_FORMAT_E5M2, 0x10, 0x40},
+      {AGX_FP8_FORMAT_E4M3_SATFN, 0xd0, 0x00},
+      {AGX_FP8_FORMAT_E5M2_SATFN, 0x90, 0x40},
+   };
+   for (const auto &t : packs) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      agx_packfp8_agx3_to(b, h8, r16, r18, t.format);
+      agx_stop(b);
+      expect(b, {0x27, 0x80, 0x00, 0x8a, 0x21, 0x00, 0xad, 0x12, 0x90, 0x84,
+                 t.byte10, t.byte11});
+   }
+
+   /* Last reads, source modifiers, a 16-bit source and a constant */
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   agx_index last16 = r16, last18 = r18;
+   last16.discard = last18.discard = true;
+   agx_packfp8_agx3_to(b, h8, last16, last18, AGX_FP8_FORMAT_E4M3);
+   agx_stop(b);
+   expect(b, {0x27, 0x00, 0x00, 0x8a, 0x25, 0x00, 0xad, 0x12, 0x90, 0x84, 0x60,
+              0x00});
+
+   b = builder(AGX_ISA_ENCODING_AGX3C);
+   agx_packfp8_agx3_to(b, h8, agx_neg(r16), agx_abs(r18), AGX_FP8_FORMAT_E4M3);
+   agx_stop(b);
+   expect(b, {0x27, 0x80, 0x00, 0x8a, 0x21, 0x08, 0xad, 0x12, 0xb0, 0x84, 0x50,
+              0x00});
+
+   b = builder(AGX_ISA_ENCODING_AGX3C);
+   agx_packfp8_agx3_to(b, h8, r16, agx_immediate(0), AGX_FP8_FORMAT_E4M3);
+   agx_stop(b);
+   expect(b, {0x27, 0x80, 0x00, 0x8a, 0x21, 0x00, 0xad, 0x12, 0x10, 0x80, 0x4a,
+              0x00});
+
+   struct agx3_packfp8_desc pack_desc = {};
+   pack_desc.dest = 8;
+   for (unsigned i = 0; i < 2; ++i) {
+      pack_desc.src[i].kind = AGX3_FLTNORM_SRC_REGISTER;
+      pack_desc.src[i].value = i ? 18 : 17;
+      pack_desc.src[i].is_f16 = !i;
+   }
+   pack_desc.format = AGX3_FP8_E4M3;
+   pack_desc.wait_mask = 1;
+   uint8_t bytes[AGX3_FLTNORM_MAX_LENGTH], len = 0;
+   ASSERT_TRUE(
+      agx3_packfp8_encode(AGX_ISA_ENCODING_AGX3C, &pack_desc, bytes, &len));
+   EXPECT_EQ(std::vector<uint8_t>(bytes, bytes + len),
+             (std::vector<uint8_t>{0x27, 0x85, 0x00, 0x8a, 0x21, 0x00, 0xad,
+                                   0x12, 0x88, 0x84, 0x50, 0x00}));
+
+   /* Format 0 is another E4M3. */
+   pack_desc.format = 0;
+   EXPECT_FALSE(
+      agx3_packfp8_encode(AGX_ISA_ENCODING_AGX3C, &pack_desc, bytes, &len));
+
+   for (unsigned bf16 = 0; bf16 < 2; ++bf16) {
+      agx_index dest = agx_register(16, bf16 ? AGX_SIZE_16 : AGX_SIZE_32);
+      dest.channels_m1 = 1;
+      for (unsigned e5m2 = 0; e5m2 < 2; ++e5m2) {
+         b = builder(AGX_ISA_ENCODING_AGX3C);
+         agx_unpackfp8_agx3_to(b, dest, h8,
+                               e5m2 ? AGX_FP8_FORMAT_E5M2 : AGX_FP8_FORMAT_E4M3);
+         agx_stop(b);
+         expect(b, {0xa7, 0x80, 0x00, (uint8_t)(bf16 ? 0x58 : 0x5a), 0x29, 0x00,
+                    0xac, 0x02, (uint8_t)(e5m2 ? 0x50 : 0x10),
+                    (uint8_t)(e5m2 ? 0x00 : 0x02)});
+      }
+   }
+
+   struct agx3_unpackfp8_desc unpack_desc = {};
+   unpack_desc.dest = 17;
+   unpack_desc.dest_bf16 = true;
+   unpack_desc.dest_hint = true;
+   unpack_desc.src = 8;
+   unpack_desc.src_kill = true;
+   unpack_desc.format = AGX3_FP8_E4M3;
+   unpack_desc.wait_mask = 2;
+   ASSERT_TRUE(
+      agx3_unpackfp8_encode(AGX_ISA_ENCODING_AGX3C, &unpack_desc, bytes, &len));
+   EXPECT_EQ(std::vector<uint8_t>(bytes, bytes + len),
+             (std::vector<uint8_t>{0xa7, 0x08, 0x00, 0x59, 0x2d, 0x00, 0xac,
+                                   0x02, 0x10, 0x02}));
+
+   unpack_desc.format = 3;
+   EXPECT_FALSE(
+      agx3_unpackfp8_encode(AGX_ISA_ENCODING_AGX3C, &unpack_desc, bytes, &len));
+   unpack_desc.format = AGX3_FP8_E5M2;
+
+   /* fp32 lanes start at an even register. */
+   unpack_desc.dest_bf16 = false;
+   EXPECT_FALSE(
+      agx3_unpackfp8_encode(AGX_ISA_ENCODING_AGX3C, &unpack_desc, bytes, &len));
+
+   /* What the instructions cannot do refuses the shader. */
+   agx_index f32x2 = r16, f32x4 = r16;
+   f32x2.channels_m1 = 1;
+   f32x4.channels_m1 = 3;
+   for (unsigned i = 0; i < 9; ++i) {
+      SCOPED_TRACE(i);
+      b = builder(i == 0 ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C);
+      key.dev.emit_agx3d = i == 1;
+      switch (i) {
+      case 2:
+         agx_packfp8_agx3_to(b, h8, agx_uniform(16, AGX_SIZE_32), r18,
+                             AGX_FP8_FORMAT_E4M3);
+         break;
+      case 3:
+         agx_packfp8_agx3_to(b, h8, f32x2, r18, AGX_FP8_FORMAT_E4M3);
+         break;
+      case 4:
+         agx_packfp8_agx3_to(b, h8, r16, r18, AGX_FP8_FORMAT_E4M3)
+            ->saturate = true;
+         break;
+      case 5:
+         agx_unpackfp8_agx3_to(b, f32x2, agx_uniform(8, AGX_SIZE_16),
+                               AGX_FP8_FORMAT_E4M3);
+         break;
+      case 6:
+         agx_unpackfp8_agx3_to(b, f32x4, h8, AGX_FP8_FORMAT_E4M3);
+         break;
+      case 7:
+         agx_unpackfp8_agx3_to(b, f32x2, h8, AGX_FP8_FORMAT_E4M3_SATFN);
+         break;
+      case 8:
+         agx_unpackfp8_agx3_to(b, f32x2, agx_neg(h8), AGX_FP8_FORMAT_E4M3);
+         break;
+      default:
+         agx_packfp8_agx3_to(b, h8, r16, r18, AGX_FP8_FORMAT_E4M3);
+         break;
+      }
+      agx_stop(b);
+      pack(b, false);
+      key.dev.emit_agx3d = false;
+   }
+}
+
 /* An 8-bit sRGB attachment is U8NORM storage whose colour lanes the pack and
  * unpack convert: agx_compile.c marks the encoded lanes in the instruction's
  * mask, and the packer selects Apple's modes from it (s_rgba / s_r8 /

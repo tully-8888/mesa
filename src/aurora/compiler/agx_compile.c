@@ -11003,6 +11003,22 @@ agx_nir_is_bit_index(nir_scalar index, nir_block *block)
                block)));
 }
 
+/* One lane of an FP8 unpack, fp32 or bfloat16 by the size of dst. The unpack
+ * always writes both lanes, and agx_opt_cse() merges the ones that read the
+ * same bytes. */
+static agx_instr *
+agx_emit_unpack_fp8(agx_builder *b, agx_index dst, agx_index bytes,
+                    unsigned lane, enum agx_fp8_format format)
+{
+   agx_index lanes = agx_vec_temp(b->shader, dst.size, 2);
+   agx_unpackfp8_agx3_to(b, lanes, bytes, format);
+
+   agx_instr *split = agx_split(b, 2, lanes);
+   split->dest[lane] = dst;
+   split->dest[1 - lane] = agx_temp(b->shader, dst.size);
+   return split;
+}
+
 static agx_instr *
 agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
 {
@@ -11079,6 +11095,29 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          nir_alu_instr_no_contract(instr) || nir_alu_instr_is_exact(instr);
       return I;
    }
+
+   case nir_op_pack_e4m3fn_2x8_split_agx3:
+      return agx_packfp8_agx3_to(b, dst, s0, s1, AGX_FP8_FORMAT_E4M3);
+   case nir_op_pack_e4m3fn_satfn_2x8_split_agx3:
+      return agx_packfp8_agx3_to(b, dst, s0, s1, AGX_FP8_FORMAT_E4M3_SATFN);
+   case nir_op_pack_e5m2_2x8_split_agx3:
+      return agx_packfp8_agx3_to(b, dst, s0, s1, AGX_FP8_FORMAT_E5M2);
+   case nir_op_pack_e5m2_satfn_2x8_split_agx3:
+      return agx_packfp8_agx3_to(b, dst, s0, s1, AGX_FP8_FORMAT_E5M2_SATFN);
+
+   case nir_op_unpack_e4m3fn_2x8_split_x_agx3:
+   case nir_op_unpack_e4m3fn_2x8_bf16_split_x_agx3:
+      return agx_emit_unpack_fp8(b, dst, s0, 0, AGX_FP8_FORMAT_E4M3);
+   case nir_op_unpack_e4m3fn_2x8_split_y_agx3:
+   case nir_op_unpack_e4m3fn_2x8_bf16_split_y_agx3:
+      return agx_emit_unpack_fp8(b, dst, s0, 1, AGX_FP8_FORMAT_E4M3);
+   case nir_op_unpack_e5m2_2x8_split_x_agx3:
+   case nir_op_unpack_e5m2_2x8_bf16_split_x_agx3:
+      return agx_emit_unpack_fp8(b, dst, s0, 0, AGX_FP8_FORMAT_E5M2);
+   case nir_op_unpack_e5m2_2x8_split_y_agx3:
+   case nir_op_unpack_e5m2_2x8_bf16_split_y_agx3:
+      return agx_emit_unpack_fp8(b, dst, s0, 1, AGX_FP8_FORMAT_E5M2);
+
       UNOP(fround_even, roundeven);
       UNOP(ftrunc, trunc);
       UNOP(ffloor, floor);
@@ -19535,6 +19574,8 @@ agx3_can_hoist_static_fill_across(const agx_instr *I, const agx_instr *J,
    case AGX_OPCODE_FFS:
    case AGX_OPCODE_FLTNORM_AGX3:
    case AGX_OPCODE_NORMFLT_AGX3:
+   case AGX_OPCODE_PACKFP8_AGX3:
+   case AGX_OPCODE_UNPACKFP8_AGX3:
    case AGX_OPCODE_BITTEST_SELECT_AGX3:
    case AGX_OPCODE_GET_SR:
       break;
@@ -19550,7 +19591,8 @@ agx3_can_hoist_static_fill_across(const agx_instr *I, const agx_instr *J,
    /* Never cross r0l (half 0, exec-mask nesting counter). */
    if (J->nr_dests != 1 || J->dest[0].type != AGX_INDEX_REGISTER ||
        J->dest[0].memory || J->dest[0].value == 0 ||
-       (agx_channels(J->dest[0]) != 1 && J->op != AGX_OPCODE_NORMFLT_AGX3))
+       (agx_channels(J->dest[0]) != 1 && J->op != AGX_OPCODE_NORMFLT_AGX3 &&
+        J->op != AGX_OPCODE_UNPACKFP8_AGX3))
       return false;
 
    if (agx3_registers_overlap(I->dest[0], J->dest[0]))
