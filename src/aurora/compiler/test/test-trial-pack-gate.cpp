@@ -97,6 +97,72 @@ build_shader(mesa_shader_stage stage, unsigned nr_live, unsigned nr_consts = 0)
    return b.shader;
 }
 
+/* A GEMM loop on 16x16 tiles. Each iteration loads rows + cols tiles and adds
+ * their products to rows * cols accumulators. */
+static nir_shader *
+build_matmad_loop(unsigned rows, unsigned cols)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "trial_matmad_loop");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *count = agx_test_load_preamble(&b, 1, 32, 4);
+   nir_def *index = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   auto address = [&](nir_def *vec4) {
+      return nir_iadd(&b, base, nir_u2u64(&b, nir_imul_imm(&b, vec4, 16)));
+   };
+
+   std::vector<nir_variable *> acc;
+   for (unsigned i = 0; i < rows * cols; ++i) {
+      acc.push_back(nir_local_variable_create(
+         b.impl, glsl_vector_type(GLSL_TYPE_FLOAT, 8), "acc"));
+      nir_store_var(&b, acc[i], nir_imm_zero(&b, 8, 32), 0xff);
+   }
+   nir_variable *iter_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_store_var(&b, iter_var, nir_imm_int(&b, 0), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iter_var);
+      nir_break_if(&b, nir_uge(&b, i, count));
+
+      std::vector<nir_def *> tiles;
+      for (unsigned t = 0; t < rows + cols; ++t) {
+         nir_def *first = nir_imul_imm(
+            &b, nir_iadd_imm(&b, nir_imul_imm(&b, i, rows + cols), t), 64);
+         nir_def *tile =
+            nir_load_global(&b, 8, 16, address(nir_iadd(&b, first, index)));
+         nir_intrinsic_set_align(nir_def_as_intrinsic(tile), 16, 0);
+         nir_intrinsic_set_access(nir_def_as_intrinsic(tile),
+                                  ACCESS_NON_WRITEABLE);
+         tiles.push_back(tile);
+      }
+
+      for (unsigned k = 0; k < rows * cols; ++k) {
+         nir_def *sum = nir_cmat_muladd_agx(
+            &b, tiles[k / cols], tiles[rows + k % cols],
+            nir_load_var(&b, acc[k]), .src_type = nir_type_float16,
+            .src_type2 = nir_type_float16);
+         nir_store_var(&b, acc[k], sum, 0xff);
+      }
+      nir_store_var(&b, iter_var, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   for (unsigned k = 0; k < 2 * rows * cols; ++k) {
+      nir_def *half =
+         nir_channels(&b, nir_load_var(&b, acc[k / 2]), k & 1 ? 0xf0 : 0x0f);
+      nir_def *dst = address(nir_iadd_imm(&b, index, k * 64));
+      nir_intrinsic_set_align(nir_store_global(&b, half, dst), 16, 0);
+   }
+
+   agx_preprocess_nir(b.shader);
+   return b.shader;
+}
+
 /* Compile and count the programs packed on the way, through the line that
  * AGX_MESA_DEBUG=binaries prints for each. */
 static unsigned
@@ -198,4 +264,25 @@ TEST(TrialPackGateDeathTest, UnreachedPreambleCapIsNotCompiledTwice)
     * whose preamble is capped at 480 halves. Here promoted constants fill the
     * file and the preamble is far below the cap, so both are the same. */
    EXPECT_EXIT(_exit(compare_preamble_caps()), testing::ExitedWithCode(0), "");
+}
+
+/* The retries after the first compile trade the overlap of loads and products
+ * for threads. A loop that multiplies 16x16 matrices keeps its first schedule,
+ * so only one program is packed. */
+TEST(TrialPackGateDeathTest, MatrixLoopKeepsItsFirstSchedule)
+{
+   GTEST_FLAG_SET(death_test_style, "threadsafe");
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17S;
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
+
+   EXPECT_EXIT(_exit(count_packed(build_matmad_loop(2, 2), key)),
+               testing::ExitedWithCode(1), "");
+   EXPECT_EXIT(_exit(count_packed(build_matmad_loop(2, 3), key)),
+               testing::ExitedWithCode(1), "");
+   EXPECT_EXIT(_exit(count_packed(build_matmad_loop(3, 2), key)),
+               testing::ExitedWithCode(1), "");
 }

@@ -32485,6 +32485,27 @@ agx2_occupancy_remat_better(const struct agx_shader_info *base,
  * AGX_MAX_TRIAL_INSTRS. */
 #define AGX_MAX_CLEAN_FS_TRIAL_INSTRS 24576
 
+/* Whether a loop of the function multiplies cooperative matrices. */
+static bool
+agx_nir_has_matmad_loop(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      bool in_loop = false;
+      for (nir_cf_node *p = block->cf_node.parent; p; p = p->parent)
+         in_loop |= p->type == nir_cf_node_loop;
+      if (!in_loop)
+         continue;
+
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_cmat_muladd_agx)
+            return true;
+      }
+   }
+   return false;
+}
+
 static bool
 agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      struct agx_shader_key *key, struct util_dynarray *binary,
@@ -32863,14 +32884,15 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       return true;
    }
 
-   /* Non-spilling M5 cooperative-matrix compute loops scheduled under the
-    * occupancy-tier-aligned ILP cap already balance load staggering, matmad
-    * interleaving, and occupancy; skip aggressive occupancy-squeeze retries
-    * that otherwise serialize loads and break matmad overlap. */
-   if (compiled && out->m5_matmad_ilp_capped &&
-       agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
-       out->stats.loop_cf_drains == 0 &&
-       agx_occupancy_for_register_count(out->nr_gprs).max_threads >= 576u) {
+   /* A loop that multiplies cooperative matrices on M5 needs its loads and
+    * products to overlap more than it needs threads. The retries below take
+    * any program with more threads. They get there by loading each operand
+    * right before its use, or by computing values again. Keep the first
+    * schedule of such a loop unless it spills. */
+   if (compiled && m5_main && m5_compute && agx_spill_ops(&out->stats) == 0 &&
+       agx_effective_scratch_B(out) == 0 && out->stats.loop_cf_drains == 0 &&
+       agx_occupancy_for_register_count(out->nr_gprs).max_threads >= 576u &&
+       agx_nir_has_matmad_loop(impl)) {
       ralloc_free(snap.ctx);
       return true;
    }

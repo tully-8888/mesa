@@ -451,7 +451,6 @@ struct agx_shader_info {
    bool has_multi_mem_block;
    bool has_pure_load_block;
    bool fs_spill_ra_hoist_rescued;
-   bool m5_matmad_ilp_capped;
 
    /* How many of stats.carriers wait inside a loop */
    uint16_t loop_carriers;

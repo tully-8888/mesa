@@ -6834,12 +6834,8 @@ agx_ilp_schedule(agx_context *ctx)
                         false, false, w_strict_ra, false, &dag_state);
                   }
                }
-               if (scheduled && m5_matmad_ra_cap > 12) {
-                  if (!ctx->m5_hoist_ra_cap)
-                     ctx->m5_hoist_ra_cap = (unsigned)(m5_matmad_ra_cap - 12);
-                  if (ctx->out)
-                     ctx->out->m5_matmad_ilp_capped = true;
-               }
+               if (scheduled && m5_matmad_ra_cap > 12 && !ctx->m5_hoist_ra_cap)
+                  ctx->m5_hoist_ra_cap = (unsigned)(m5_matmad_ra_cap - 12);
                if (!scheduled && m5_dense_sample_trial &&
                    !in_loop[block->index] && !copy &&
                    samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES && ra_size16) {
