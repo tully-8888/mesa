@@ -65,7 +65,8 @@ static int64_t fake_now_ns = INT64_C(1000000000);
 static bool meminfo_readable = true;
 static bool swap_readable = true;
 /* hk_AllocateMemory() reads /proc/meminfo only when the BO cache misses, and
- * never below 1 MiB. Count the reads to check that. */
+ * never below 1 MiB, or 16 MiB when the kernel reclaims idle GPU memory. Count
+ * the reads to check that. */
 static unsigned meminfo_reads;
 /* Freeing a BO returns its pages to the system. */
 static bool free_returns_available;
@@ -1202,14 +1203,68 @@ main(void)
       hk_FreeMemory(hk_device_to_handle(dev), burst[i], &allocator);
    agx_bo_cache_evict_all(&dev->dev);
 
-   /* The same low MemAvailable is admitted by a reclaim-capable kernel. */
+   /* With no memory available, a reclaim-capable kernel still gets every
+    * allocation below 16 MiB, and /proc/meminfo is not read. */
    dev->dev.params.features |= DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM;
    set_fake_available(0);
    meminfo_reads = 0;
-   /* Only the kernel refuses memory (limit - host = 1664 MiB here). When it
-    * refuses while idle BOs sit in the BO cache, the allocation evicts the
-    * cache and tries once more. The mock kernel counts cached BOs as
-    * pinned. */
+   before = bo_calls;
+   assert(alloc(dev, 16 * MIB - AIL_PAGESIZE, &memory) == VK_SUCCESS);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+   assert(alloc_capture_replay(dev, 16 * MIB - AIL_PAGESIZE, &memory) ==
+          VK_SUCCESS);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   assert(!meminfo_reads && bo_calls == before + 2 && !pinned);
+   /* A larger one is refused before it reaches the kernel. */
+   assert(alloc(dev, 16 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(meminfo_reads == 1);
+   assert(alloc_capture_replay(dev, 16 * MIB, &memory) ==
+          VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(meminfo_reads == 3 && bo_calls == before + 2);
+   /* Under virtio nothing reclaims, so the check starts at 1 MiB. */
+   dev->dev.is_virtio = true;
+   assert(alloc(dev, MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == before + 2);
+   dev->dev.is_virtio = false;
+
+   /* 64 GiB of RAM, 17 GiB of it available: 31 GiB is refused, although the
+    * heap has room and the mock kernel would grant it. 15 GiB fits above the
+    * reserve. Swap makes room for more, but not for all of it. */
+   const uint64_t heap_limit = pdev->mem_heaps[0].allocation_limit;
+   const uint64_t old_total = fake_total;
+   pdev->mem_heaps[0].size = pdev->mem_heaps[0].capacity =
+      pdev->mem_heaps[0].allocation_limit = UINT64_C(48) * 1024 * MIB;
+   fake_total = UINT64_C(64) * 1024 * MIB;
+   for (unsigned swap = 0; swap < 2; ++swap) {
+      fake_swap_free = swap ? UINT64_C(16) * 1024 * MIB : 0;
+      set_fake_available(UINT64_C(17) * 1024 * MIB);
+      before = bo_calls;
+      assert(alloc(dev, UINT64_C(31) * 1024 * MIB, &memory) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(alloc_capture_replay(dev, UINT64_C(31) * 1024 * MIB, &memory) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(bo_calls == before);
+      const VkResult expected =
+         swap ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      assert(alloc(dev, UINT64_C(23) * 1024 * MIB, &memory) == expected);
+      if (expected == VK_SUCCESS)
+         hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+      assert(alloc(dev, UINT64_C(15) * 1024 * MIB, &memory) == VK_SUCCESS);
+      hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+      agx_bo_cache_evict_all(&dev->dev);
+      assert(!pinned);
+   }
+   fake_swap_free = 0;
+   fake_total = old_total;
+   pdev->mem_heaps[0].size = pdev->mem_heaps[0].capacity =
+      pdev->mem_heaps[0].allocation_limit = heap_limit;
+
+   /* With enough memory, only the kernel refuses it (limit - host = 1664 MiB
+    * here). When it refuses while idle BOs sit in the BO cache, the allocation
+    * evicts the cache and tries once more. The mock kernel counts cached BOs
+    * as pinned. */
+   set_fake_available(64 * 1024 * MIB);
    passing = 1024;
    limited = true;
    VkDeviceMemory cached_chunks[4];
@@ -1228,8 +1283,8 @@ main(void)
    /* With nothing to evict, a kernel refusal fails the allocation. */
    assert(alloc(dev, 2048 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(!pinned);
-   /* Capture/replay memory is left to the kernel as well, and a refusal
-    * evicts the BO cache and tries once more. */
+   /* A kernel refusal of capture/replay memory evicts the BO cache and tries
+    * once more as well. */
    for (unsigned i = 0; i < 4; ++i)
       assert(alloc(dev, 64 * MIB, &cached_chunks[i]) == VK_SUCCESS);
    for (unsigned i = 0; i < 4; ++i)
@@ -1245,7 +1300,6 @@ main(void)
    kernel_oom_attempts = 0;
    limited = false;
 
-   assert(!meminfo_reads);
    dev->dev.params.features &= ~DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM;
    set_fake_available(64 * 1024 * MIB);
    /* Capture/replay memory never comes from the cache and never goes back

@@ -45,6 +45,13 @@
  * below the reserve every vkAllocateMemory would fail, including ones the
  * compositor needs. heapBudget leaves out the same reserve.
  *
+ * A kernel with DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM takes back idle GPU memory
+ * before it populates new memory, so leave allocations below 16 MiB to it.
+ * Reclaim never refuses a larger one, though: a request for more than what is
+ * left pins every free page, and the page faults of other processes then
+ * invoke the OOM killer. Idle GPU memory is shmem, which needs swap space to
+ * become free, so the swap credit below already counts what reclaim can do.
+ *
  * When Linux swap or RAM-backed zram is active, MemAvailable excludes cold
  * anonymous pages that kswapd has not yet reclaimed under default
  * vm.watermark_scale_factor. Fall back to hk_system_memory_budget_allows()
@@ -58,6 +65,19 @@ static simple_mtx_t hk_meminfo_cache_lock = SIMPLE_MTX_INITIALIZER;
 static int64_t hk_meminfo_cache_ns;
 static uint64_t hk_meminfo_cache_available;
 static bool hk_meminfo_cache_valid;
+
+/* Whether to compare an allocation with the system memory that is left before
+ * the kernel is asked for it. */
+static bool
+hk_checks_system_memory(const struct agx_device *dev, uint64_t size)
+{
+   const bool kernel_reclaims =
+      !dev->is_virtio &&
+      (dev->params.features & DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM);
+
+   return size >= (kernel_reclaims ? HK_MEMORY_CHECK_MIN_RECLAIM
+                                   : HK_MEMORY_CHECK_MIN);
+}
 
 uint64_t
 hk_memory_reserve(void)
@@ -781,8 +801,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
        * discarding purged entries), avoiding both a duplicate cache-lock walk
        * and per-allocation /proc/meminfo reads. Capture/replay memory never
        * comes from the cache (agx_bo_create_at()) and always allocates. */
-      const bool kernel_reclaims = !dev->dev.is_virtio &&
-         (dev->dev.params.features & DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM);
+      const bool check_memory =
+         hk_checks_system_memory(&dev->dev, aligned_size);
       bool mem_rejected = false;
       /* D3D12 promises 64 KiB alignment for heap addresses, and this costs
        * only virtual address space. Align large allocations to 2 MiB so UAT
@@ -792,7 +812,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       if (capture_replay) {
          /* Not from the cache, but as in agx_bo_create_checked(), idle cached
           * BOs must not be why it fails: evict them and ask once more. */
-         if (!kernel_reclaims && !hk_system_memory_fits(aligned_size)) {
+         if (check_memory && !hk_system_memory_fits(aligned_size)) {
             agx_bo_cache_evict_all(&dev->dev);
             mem_rejected = !hk_system_memory_fits(aligned_size);
          }
@@ -800,12 +820,12 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          errno = 0;
          mem->bo = agx_bo_create_checked(
             &dev->dev, aligned_size, va_align, flags, "App memory",
-            kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+            check_memory ? hk_allow_bo_alloc : NULL, &mem_rejected);
          if (!mem->bo && !mem_rejected && va_align > 64 * 1024 &&
              errno == ENOSPC) {
             mem->bo = agx_bo_create_checked(
                &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
-               kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+               check_memory ? hk_allow_bo_alloc : NULL, &mem_rejected);
          }
       }
 
@@ -826,8 +846,9 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
                ? 64 * 1024
                : va_align;
          /* As in agx_bo_create_checked(), a kernel refusal evicts the idle
-          * cached BOs and tries once more; with bit 49 this is the only
-          * eviction. A failed agx_bo_create_at() frees its address. */
+          * cached BOs and tries once more; for sizes that are not checked
+          * above, this is the only eviction. A failed agx_bo_create_at() frees
+          * its address. */
          for (unsigned attempt = 0; !mem->bo && attempt < 2; attempt++) {
             if (attempt)
                agx_bo_cache_evict_all(&dev->dev);
