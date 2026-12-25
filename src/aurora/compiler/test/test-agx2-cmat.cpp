@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <gtest/gtest.h>
 
 #include "agx_compiler.h"
@@ -1471,6 +1472,205 @@ TEST(AGX3Cmat, SharedLoadsClaimOnlyKnownAlignment)
                        16, 16, 2, tile(1, 0));
    expect_shared_loads("float16_t tiles[0][0]", f16_tiles, GLSL_TYPE_FLOAT16,
                        16, 16, 4, tile(0, 0));
+
+   glsl_type_singleton_decref();
+}
+
+/* for (i = 0; i < n; ++i) { mat = load(tiles[i * 16]); acc += mat; extra(); } */
+static nir_shader *
+build_robust_cmat_loop(
+   const std::function<void(nir_builder *, nir_deref_instr *mat,
+                            nir_deref_instr *tiles, nir_def *i)> &extra = {},
+   bool exit_phi = false)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "robust_cmat_loop");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   struct glsl_cmat_description desc = {};
+   desc.rows = 16;
+   desc.cols = 16;
+   desc.element_type = GLSL_TYPE_INT8;
+   desc.scope = SCOPE_SUBGROUP;
+   desc.use = GLSL_CMAT_USE_A;
+   const struct glsl_type *type = glsl_cmat_type(&desc);
+
+   const struct glsl_type *bytes = glsl_array_type(glsl_int8_t_type(), 0, 1);
+   nir_deref_instr *tiles = nir_build_deref_cast(
+      &b, nir_load_preamble(&b, 4, 32, .base = 0), nir_var_mem_ssbo, bytes, 1);
+   nir_deref_instr *out = nir_build_deref_cast(
+      &b, nir_load_preamble(&b, 4, 32, .base = 4), nir_var_mem_ssbo, bytes, 1);
+   nir_def *count = nir_load_preamble(&b, 1, 32, .base = 8);
+
+   nir_deref_instr *mat = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, type, "mat"));
+   nir_deref_instr *acc = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, type, "acc"));
+   nir_variable *index =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_cmat_construct(&b, &acc->def, nir_imm_intN_t(&b, 0, 8));
+   nir_store_var(&b, index, nir_imm_int(&b, 0), 1);
+
+   nir_phi_instr *phi = NULL;
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, index);
+      nir_if *done = nir_push_if(&b, nir_uge(&b, i, count));
+      if (exit_phi) {
+         nir_def *value = nir_cmat_extract(&b, 8, &acc->def, nir_imm_int(&b, 0));
+         phi = nir_phi_instr_create(b.shader);
+         nir_def_init(&phi->instr, &phi->def, 1, 8);
+         nir_phi_instr_add_src(phi, nir_cursor_current_block(b.cursor), value);
+      }
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, done);
+      nir_deref_instr *tile =
+         nir_build_deref_array(&b, tiles, nir_imul_imm(&b, i, 16));
+      nir_cmat_load(&b, &mat->def, &tile->def, nir_imm_int(&b, 64),
+                    .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_binary_op(&b, &acc->def, &acc->def, &mat->def,
+                         .alu_op = nir_op_iadd);
+      if (extra)
+         extra(&b, mat, tiles, i);
+      nir_store_var(&b, index, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   if (phi) {
+      nir_builder_instr_insert(&b, &phi->instr);
+      nir_store_deref(&b, nir_build_deref_array_imm(&b, out, 256), &phi->def, 1);
+   }
+   nir_cmat_store(&b, &nir_build_deref_array_imm(&b, out, 0)->def, &acc->def,
+                  nir_imm_int(&b, 16),
+                  .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_lower_vars_to_ssa(b.shader);
+   return b.shader;
+}
+
+static unsigned
+count_in(nir_cf_node *node, nir_intrinsic_op op, unsigned access = 0)
+{
+   unsigned n = 0;
+   nir_foreach_block_in_cf_node(block, node) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         n += intr->intrinsic == op &&
+              (nir_intrinsic_access(intr) & access) == access;
+      }
+   }
+   return n;
+}
+
+/* A loop over tiles runs without a check per element. Only when a tile was not
+ * in its buffer as a whole does it run again, with the checks. */
+TEST(AGX3Cmat, RobustLoopRunsUncheckedFirst)
+{
+   glsl_type_singleton_init_or_ref();
+
+   nir_shader *nir = build_robust_cmat_loop();
+   ASSERT_TRUE(agx_nir_version_robust_cmat_loops(nir));
+   nir_validate_shader(nir, "after agx_nir_version_robust_cmat_loops");
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_loop *loop = NULL;
+   nir_if *repeat = NULL;
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_loop)
+         loop = nir_cf_node_as_loop(node);
+      else if (node->type == nir_cf_node_if)
+         repeat = nir_cf_node_as_if(node);
+   }
+   ASSERT_NE(loop, nullptr);
+   ASSERT_NE(repeat, nullptr);
+   EXPECT_EQ(count_in(&loop->cf_node, nir_intrinsic_cmat_load), 1u);
+   EXPECT_EQ(count_in(&loop->cf_node, nir_intrinsic_cmat_load,
+                      ACCESS_IN_BOUNDS), 1u);
+   EXPECT_EQ(count_in(&repeat->cf_node, nir_intrinsic_cmat_load), 2u);
+   EXPECT_EQ(count_in(&repeat->cf_node, nir_intrinsic_cmat_load,
+                      ACCESS_IN_BOUNDS), 1u);
+
+   ASSERT_TRUE(agx_nir_lower_cmat(nir, true, false, true, true));
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
+            nir_address_format_64bit_bounded_global);
+   NIR_PASS(_, nir, nir_opt_dce);
+   nir_validate_shader(nir, "after explicit io");
+   EXPECT_EQ(count_in(&loop->cf_node, nir_intrinsic_load_global_bounded), 0u);
+   EXPECT_GT(count_in(&loop->cf_node, nir_intrinsic_load_global), 0u);
+   EXPECT_GT(count_in(&repeat->cf_node, nir_intrinsic_load_global_bounded), 0u);
+
+   ralloc_free(nir);
+   glsl_type_singleton_decref();
+}
+
+/* A loop that cannot run twice, or whose path or results outside of matrices
+ * could differ the second time, stays as it is. */
+TEST(AGX3Cmat, RobustLoopWithOtherEffectsRunsOnce)
+{
+   glsl_type_singleton_init_or_ref();
+
+   auto word = [](nir_builder *b, nir_deref_instr *tiles, nir_def *i) {
+      return nir_build_deref_array(b, tiles, i);
+   };
+   const std::function<void(nir_builder *, nir_deref_instr *,
+                            nir_deref_instr *, nir_def *)> extras[] = {
+      /* A store */
+      [&](nir_builder *b, nir_deref_instr *, nir_deref_instr *tiles,
+          nir_def *i) {
+         nir_store_deref(b, word(b, tiles, i), nir_u2u8(b, i), 1);
+      },
+      /* An atomic */
+      [&](nir_builder *b, nir_deref_instr *, nir_deref_instr *tiles,
+          nir_def *i) {
+         nir_deref_instr *counter = nir_build_deref_cast(
+            b, &word(b, tiles, i)->def, nir_var_mem_ssbo, glsl_uint_type(), 4);
+         nir_deref_atomic(b, 32, &counter->def, i, .atomic_op = nir_atomic_op_iadd);
+      },
+      /* A barrier */
+      [&](nir_builder *b, nir_deref_instr *, nir_deref_instr *, nir_def *) {
+         nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_ssbo);
+      },
+      /* A volatile load */
+      [&](nir_builder *b, nir_deref_instr *, nir_deref_instr *tiles,
+          nir_def *i) {
+         nir_load_deref_with_access(b, word(b, tiles, i), ACCESS_VOLATILE);
+      },
+      /* A branch on what a matrix holds */
+      [&](nir_builder *b, nir_deref_instr *mat, nir_deref_instr *, nir_def *i) {
+         nir_break_if(b, nir_ieq_imm(b, nir_cmat_extract(b, 8, &mat->def, i), 7));
+      },
+      /* A matrix element must not select a speculative load address. */
+      [&](nir_builder *b, nir_deref_instr *mat, nir_deref_instr *tiles,
+          nir_def *i) {
+         nir_def *idx = nir_u2u32(b, nir_cmat_extract(b, 8, &mat->def, i));
+         nir_load_deref(b, word(b, tiles, idx));
+      },
+      /* A branch on memory that others write meanwhile */
+      [&](nir_builder *b, nir_deref_instr *, nir_deref_instr *tiles,
+          nir_def *i) {
+         nir_break_if(b, nir_ieq_imm(b, nir_load_deref_with_access(
+                                           b, word(b, tiles, i), ACCESS_COHERENT), 7));
+      },
+   };
+   /* An exit phi uses the value on the break edge inside the loop. */
+   nir_shader *with_phi = build_robust_cmat_loop({}, true);
+   nir_validate_shader(with_phi, "loop with escaping matrix element");
+   EXPECT_FALSE(agx_nir_version_robust_cmat_loops(with_phi));
+   ralloc_free(with_phi);
+
+   for (const auto &extra : extras) {
+      nir_shader *nir = build_robust_cmat_loop(extra);
+      EXPECT_FALSE(agx_nir_version_robust_cmat_loops(nir))
+         << "extra effect " << &extra - extras;
+      ralloc_free(nir);
+   }
 
    glsl_type_singleton_decref();
 }

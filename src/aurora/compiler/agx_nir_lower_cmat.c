@@ -870,8 +870,13 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       bool store = intr->intrinsic == nir_intrinsic_cmat_store;
       struct glsl_cmat_description desc = matrix_desc(intr->src[store ? 1 : 0]);
       nir_deref_instr *mem_ptr = nir_src_as_deref(intr->src[store ? 0 : 1]);
-      const bool ssbo_robust =
-         robust_ssbo && nir_deref_mode_is(mem_ptr, nir_var_mem_ssbo);
+      /* The fast loop checks a whole tile at a time. */
+      const bool in_bounds =
+         !store && (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS);
+      const bool ssbo_robust = robust_ssbo && !in_bounds &&
+                               nir_deref_mode_is(mem_ptr, nir_var_mem_ssbo);
+      const enum gl_access_qualifier load_access =
+         in_bounds ? ACCESS_IN_BOUNDS : 0;
       nir_def *data = store ? load_matrix(b, intr->src[1]) : NULL;
       nir_def *values[8];
       unsigned count = desc.rows * desc.cols / 32;
@@ -936,7 +941,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
             ptr = nir_build_deref_cast_with_alignment(
                b, &ptr->def, ptr->modes, glsl_vector_type(GLSL_TYPE_UINT, 4),
                0, 4, 0);
-            nir_def *words = nir_load_deref(b, ptr);
+            nir_def *words = nir_load_deref_with_access(b, ptr, load_access);
             /* A select of a half per element, never a shift of the word. */
             nir_def *odd = nir_ine_imm(b, nir_iand_imm(b, col, 1), 0);
             for (unsigned e = 0; e < 4; ++e) {
@@ -964,7 +969,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
                ptr = nir_build_deref_cast_with_alignment(
                   b, &ptr->def, ptr->modes,
                   glsl_vector_type(desc.element_type, 4), 0, bytes, 0);
-               nir_def *loaded = nir_load_deref(b, ptr);
+               nir_def *loaded = nir_load_deref_with_access(b, ptr, load_access);
                values[i + half * 2] = nir_channel(b, loaded, half);
                values[i + half * 2 + 1] = nir_channel(b, loaded, half + 2);
             }
@@ -1001,7 +1006,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
                channels[j] = nir_channel(b, data, i + j * component_step);
             nir_store_deref(b, ptr, nir_vec(b, channels, width), ~0);
          } else {
-            nir_def *loaded = nir_load_deref(b, ptr);
+            nir_def *loaded = nir_load_deref_with_access(b, ptr, load_access);
             if (word)
                loaded = nir_unpack_32_4x8(b, loaded);
             for (unsigned j = 0; j < width; ++j)
@@ -1506,6 +1511,460 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
    tiled16 = false;
    _mesa_hash_table_destroy(types, NULL);
    return true;
+}
+
+#define CMAT_LOOP_MAX_LEAVES 64
+
+/* Reject unsupported aggregates and bound the work before expanding copies. */
+static unsigned
+type_leaves(const struct glsl_type *type)
+{
+   if (glsl_type_is_cmat(type) || glsl_type_is_vector_or_scalar(type))
+      return 1;
+
+   const unsigned length = glsl_get_length(type);
+   if (!length || length > CMAT_LOOP_MAX_LEAVES)
+      return CMAT_LOOP_MAX_LEAVES + 1;
+
+   if (glsl_type_is_struct(type)) {
+      unsigned leaves = 0;
+      for (unsigned i = 0; i < length; ++i) {
+         leaves += type_leaves(glsl_get_struct_field(type, i));
+         if (leaves > CMAT_LOOP_MAX_LEAVES)
+            return CMAT_LOOP_MAX_LEAVES + 1;
+      }
+      return leaves;
+   }
+   if (!glsl_type_is_array(type))
+      return CMAT_LOOP_MAX_LEAVES + 1;
+
+   const unsigned leaves = length * type_leaves(glsl_get_array_element(type));
+   return MIN2(leaves, CMAT_LOOP_MAX_LEAVES + 1);
+}
+
+static void
+copy_leaves(nir_builder *b, nir_deref_instr *dst, nir_deref_instr *src)
+{
+   if (glsl_type_is_cmat(src->type)) {
+      nir_cmat_copy(b, &dst->def, &src->def);
+   } else if (glsl_type_is_vector_or_scalar(src->type)) {
+      nir_store_deref(b, dst, nir_load_deref(b, src), ~0);
+   } else {
+      const bool is_struct = glsl_type_is_struct(src->type);
+      for (unsigned i = 0; i < glsl_get_length(src->type); ++i) {
+         copy_leaves(b,
+                     is_struct ? nir_build_deref_struct(b, dst, i)
+                               : nir_build_deref_array_imm(b, dst, i),
+                     is_struct ? nir_build_deref_struct(b, src, i)
+                               : nir_build_deref_array_imm(b, src, i));
+      }
+   }
+}
+
+struct cmat_loop {
+   nir_loop *loop;
+   unsigned first_block, last_block;
+   struct util_dynarray loads;   /* nir_intrinsic_instr *, checked as a whole */
+   struct util_dynarray written; /* nir_variable * */
+   unsigned leaves;
+};
+
+static nir_deref_instr *
+deref_root(nir_deref_instr *deref)
+{
+   while (deref && deref->deref_type != nir_deref_type_cast &&
+          deref->deref_type != nir_deref_type_var)
+      deref = nir_deref_instr_parent(deref);
+   return deref;
+}
+
+static bool
+cmat_loop_writes(struct cmat_loop *l, nir_src dst)
+{
+   nir_deref_instr *deref = nir_src_as_deref(dst);
+   if (!deref || !nir_deref_mode_must_be(deref, nir_var_function_temp |
+                                                   nir_var_shader_temp))
+      return false;
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (!var)
+      return false;
+   util_dynarray_foreach(&l->written, nir_variable *, v) {
+      if (*v == var)
+         return true;
+   }
+   util_dynarray_append(&l->written, var);
+   l->leaves += type_leaves(var->type);
+   return l->leaves <= CMAT_LOOP_MAX_LEAVES;
+}
+
+/* The largest stride whose tile spans less than 2^31 bytes, whatever the type
+ * the pointer points to.
+ */
+#define CMAT_LOOP_MAX_STRIDE (1u << 22)
+
+static bool
+cmat_loop_load_versionable(nir_intrinsic_instr *intr)
+{
+   nir_deref_instr *ptr = nir_src_as_deref(intr->src[1]);
+   if (!ptr || !nir_deref_mode_is(ptr, nir_var_mem_ssbo) ||
+       ptr->def.bit_size != 32 || !glsl_type_is_vector_or_scalar(ptr->type) ||
+       nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS)
+      return false;
+   nir_deref_instr *root = deref_root(ptr);
+   const nir_scalar stride = nir_get_scalar(intr->src[2].ssa, 0);
+   return root && root->deref_type == nir_deref_type_cast &&
+          (!nir_scalar_is_const(stride) ||
+           nir_scalar_as_uint(stride) < CMAT_LOOP_MAX_STRIDE);
+}
+
+/* Whether running the loop twice is the same as running it once, but for the
+ * variables it writes.
+ */
+static bool
+cmat_loop_instr(struct cmat_loop *l, nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_deref:
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+   case nir_instr_type_phi:
+      return true;
+   case nir_instr_type_jump: {
+      const nir_jump_type jump = nir_instr_as_jump(instr)->type;
+      return jump == nir_jump_break || jump == nir_jump_continue;
+   }
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) &
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+         return false;
+      switch (intr->intrinsic) {
+      case nir_intrinsic_cmat_load:
+         if (cmat_loop_load_versionable(intr))
+            util_dynarray_append(&l->loads, intr);
+         return cmat_loop_writes(l, intr->src[0]);
+      case nir_intrinsic_cmat_construct:
+      case nir_intrinsic_cmat_muladd:
+      case nir_intrinsic_cmat_convert:
+      case nir_intrinsic_cmat_unary_op:
+      case nir_intrinsic_cmat_binary_op:
+      case nir_intrinsic_cmat_scalar_op:
+      case nir_intrinsic_cmat_bitcast:
+      case nir_intrinsic_cmat_insert:
+      case nir_intrinsic_cmat_copy:
+      case nir_intrinsic_cmat_transpose:
+      case nir_intrinsic_store_deref:
+      case nir_intrinsic_copy_deref:
+         return cmat_loop_writes(l, intr->src[0]);
+      case nir_intrinsic_cmat_extract:
+      case nir_intrinsic_cmat_length:
+      case nir_intrinsic_load_deref:
+         return true;
+      default:
+         return nir_intrinsic_can_reorder(intr);
+      }
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+push_instr(nir_src *src, void *data)
+{
+   nir_instr *instr = nir_def_instr(src->ssa);
+   if (!instr->pass_flags) {
+      instr->pass_flags = 1;
+      util_dynarray_append((struct util_dynarray *)data, instr);
+   }
+   return true;
+}
+
+/* Whether a value the loop computes is the same in both runs, however its
+ * matrices were loaded: it is not made from a matrix, from a variable, nor from
+ * memory that others may write meanwhile. A phi selects by the branches of the
+ * loop, which are held to the same.
+ */
+static bool
+cmat_loop_value_fixed(const struct cmat_loop *l, nir_src *src)
+{
+   struct util_dynarray work;
+   util_dynarray_init(&work, NULL);
+   bool fixed = true;
+   push_instr(src, &work);
+   while (fixed && util_dynarray_num_elements(&work, nir_instr *)) {
+      nir_instr *instr = util_dynarray_pop(&work, nir_instr *);
+      if (instr->block->index < l->first_block ||
+          instr->block->index > l->last_block)
+         continue;
+      if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_cmat_extract ||
+             (intr->intrinsic == nir_intrinsic_load_deref &&
+              nir_deref_mode_may_be(nir_src_as_deref(intr->src[0]),
+                                    nir_var_function_temp |
+                                       nir_var_shader_temp))) {
+            fixed = false;
+            break;
+         }
+      }
+      nir_foreach_src(instr, push_instr, &work);
+   }
+   util_dynarray_fini(&work);
+   return fixed;
+}
+
+static bool
+cmat_loop_values_fixed(const struct cmat_loop *l, nir_function_impl *impl)
+{
+   /* Marks stay set for values found fixed: one walk for the whole loop. */
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block)
+         instr->pass_flags = 0;
+   }
+   nir_foreach_block_in_cf_node(block, &l->loop->cf_node) {
+      nir_if *nif = nir_block_get_following_if(block);
+      if (nif && !cmat_loop_value_fixed(l, &nif->condition))
+         return false;
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_cmat_load &&
+                !cmat_loop_value_fixed(l, &intr->src[2]))
+               return false;
+         }
+         nir_def *def = nir_instr_def(instr);
+         if (!def)
+            continue;
+         nir_foreach_use_including_if(use, def) {
+            /* A phi use is on its incoming edge, but the result can escape
+             * through a phi in the loop successor. Check the phi itself. */
+            nir_instr *consumer =
+               nir_src_is_if(use) ? NULL : nir_src_use_instr(use);
+            const unsigned user = consumer ? consumer->block->index
+                                           : nir_src_get_block(use)->index;
+            /* An unchecked value must not determine a memory address. */
+            if ((user < l->first_block || user > l->last_block ||
+                 (consumer && consumer->type == nir_instr_type_deref)) &&
+                !cmat_loop_value_fixed(l, use))
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
+/* Whether every element of a tile is in its buffer. The bytes its pointer is
+ * past the buffer descriptor's own offset are compared with a limit that only
+ * depends on the descriptor and on the stride, so in a loop over tiles what is
+ * left per tile is one compare.
+ */
+static nir_def *
+cmat_tile_in_bounds(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   const struct glsl_cmat_description desc = matrix_desc(intr->src[0]);
+   const bool row_major =
+      nir_intrinsic_matrix_layout(intr) == GLSL_MATRIX_LAYOUT_ROW_MAJOR;
+   nir_deref_instr *ptr = nir_src_as_deref(intr->src[1]);
+   nir_deref_instr *root = deref_root(ptr);
+   const unsigned ptr_elem_bytes =
+      glsl_get_vector_elements(ptr->type) * glsl_get_bit_size(ptr->type) / 8;
+   const unsigned line_bytes = (row_major ? desc.cols : desc.rows) *
+                               glsl_base_type_bit_size(desc.element_type) / 8;
+   const unsigned lines = row_major ? desc.rows : desc.cols;
+
+   nir_def *stride = intr->src[2].ssa;
+   if (stride->bit_size < 32)
+      stride = nir_u2u32(b, stride);
+   nir_def *last = nir_iadd_imm(
+      b,
+      nir_imul_imm(b, nir_u2u32(b, stride), (lines - 1) * ptr_elem_bytes),
+      line_bytes - 1);
+   if (!nir_scalar_is_const(nir_get_scalar(stride, 0))) {
+      last = nir_bcsel(b, nir_ult_imm(b, stride, CMAT_LOOP_MAX_STRIDE), last,
+                       nir_imm_int(b, UINT32_MAX));
+   }
+
+   nir_deref_instr *bytes = nir_build_deref_cast(
+      b, &root->def, root->modes, glsl_array_type(glsl_uint8_t_type(), 0, 1), 1);
+   nir_def *limit = nir_usub_sat(
+      b, nir_deref_buffer_array_length(b, 32, &bytes->def), last);
+   nir_def *offset = nir_isub(b, nir_deref_buffer_offset(b, 32, &ptr->def),
+                              nir_deref_buffer_offset(b, 32, &root->def));
+   return nir_ult(b, offset, limit);
+}
+
+/* Check the elements only of the tiles that are not in their buffer as a whole */
+static void
+cmat_loop_check_strays(nir_builder *b, nir_cf_node *repeat)
+{
+   struct util_dynarray loads;
+   util_dynarray_init(&loads, NULL);
+   nir_foreach_block_in_cf_node(block, repeat) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_cmat_load &&
+             cmat_loop_load_versionable(intr))
+            util_dynarray_append(&loads, intr);
+      }
+   }
+   util_dynarray_foreach(&loads, nir_intrinsic_instr *, load) {
+      nir_intrinsic_instr *checked = *load;
+      b->cursor = nir_before_instr(&checked->instr);
+      nir_if *nif = nir_push_if(b, cmat_tile_in_bounds(b, checked));
+      nir_instr *plain = nir_instr_clone(b->shader, &checked->instr);
+      nir_builder_instr_insert(b, plain);
+      nir_intrinsic_set_access(nir_instr_as_intrinsic(plain),
+                               nir_intrinsic_access(checked) | ACCESS_IN_BOUNDS);
+      nir_push_else(b, nif);
+      nir_instr_move(b->cursor, &checked->instr);
+      nir_pop_if(b, nif);
+   }
+   util_dynarray_fini(&loads);
+}
+
+static void
+cmat_loop_version(nir_function_impl *impl, struct cmat_loop *l)
+{
+   nir_builder b = nir_builder_at(nir_before_cf_node(&l->loop->cf_node));
+   const unsigned count = util_dynarray_num_elements(&l->written, nir_variable *);
+   nir_variable *saved[CMAT_LOOP_MAX_LEAVES];
+   assert(count <= ARRAY_SIZE(saved));
+   for (unsigned i = 0; i < count; ++i) {
+      nir_variable *var = *util_dynarray_element(&l->written, nir_variable *, i);
+      saved[i] = nir_local_variable_create(impl, var->type, "cmat_loop_in");
+      copy_leaves(&b, nir_build_deref_var(&b, saved[i]),
+                  nir_build_deref_var(&b, var));
+   }
+   nir_variable *stray =
+      nir_local_variable_create(impl, glsl_bool_type(), "cmat_loop_stray");
+   nir_store_var(&b, stray, nir_imm_false(&b), 1);
+
+   /* The repetition */
+   b.cursor = nir_after_phis(nir_loop_successor_block(l->loop));
+   nir_if *nif = nir_push_if(&b, nir_load_var(&b, stray));
+   for (unsigned i = 0; i < count; ++i) {
+      nir_variable *var = *util_dynarray_element(&l->written, nir_variable *, i);
+      copy_leaves(&b, nir_build_deref_var(&b, var),
+                  nir_build_deref_var(&b, saved[i]));
+   }
+   nir_pop_if(&b, nif);
+
+   nir_cf_list list, repeat;
+   nir_cursor at = nir_cf_extract(&list, nir_before_cf_node(&l->loop->cf_node),
+                                  nir_after_cf_node(&l->loop->cf_node));
+   nir_cf_list_clone(&repeat, &list, &nif->cf_node, NULL);
+   nir_cf_reinsert(&list, at);
+   nir_cf_reinsert(&repeat, nir_after_cf_list(&nif->then_list));
+   cmat_loop_check_strays(&b, &nif->cf_node);
+
+   util_dynarray_foreach(&l->loads, nir_intrinsic_instr *, load) {
+      nir_intrinsic_instr *intr = *load;
+      b.cursor = nir_before_instr(&intr->instr);
+      nir_def *in_bounds = cmat_tile_in_bounds(&b, intr);
+      nir_store_var(&b, stray,
+                    nir_bcsel(&b, in_bounds, nir_load_var(&b, stray),
+                              nir_imm_true(&b)),
+                    1);
+      nir_intrinsic_set_access(intr,
+                               nir_intrinsic_access(intr) | ACCESS_IN_BOUNDS);
+   }
+}
+
+static bool
+cmat_loop_try_version(nir_function_impl *impl, nir_loop *loop)
+{
+   nir_metadata_require(impl, nir_metadata_block_index);
+   struct cmat_loop l = {
+      .loop = loop,
+      .first_block = nir_loop_first_block(loop)->index,
+      .last_block = nir_loop_last_block(loop)->index,
+   };
+   util_dynarray_init(&l.loads, NULL);
+   util_dynarray_init(&l.written, NULL);
+
+   bool ok = !nir_loop_has_continue_construct(loop) &&
+             nir_loop_successor_block(loop)->predecessors.size != 0;
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         if (!ok)
+            break;
+         ok = cmat_loop_instr(&l, instr);
+      }
+   }
+   ok = ok && util_dynarray_num_elements(&l.loads, nir_intrinsic_instr *) &&
+        cmat_loop_values_fixed(&l, impl);
+   if (ok)
+      cmat_loop_version(impl, &l);
+
+   util_dynarray_fini(&l.loads);
+   util_dynarray_fini(&l.written);
+   return ok;
+}
+
+static bool
+cmat_loops_in(struct exec_list *list, struct util_dynarray *loops)
+{
+   bool any = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         any |= cmat_loops_in(&nir_cf_node_as_if(node)->then_list, loops);
+         any |= cmat_loops_in(&nir_cf_node_as_if(node)->else_list, loops);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (!cmat_loops_in(&loop->body, loops))
+            util_dynarray_append(loops, loop);
+         any = true;
+      }
+   }
+   return any;
+}
+
+/*
+ * Robust access is defined for each element of a matrix by itself, so
+ * agx_nir_lower_cmat() checks every element of a robust matrix load, which
+ * takes more instructions than the load and the product it feeds. But the
+ * loops that load and multiply tiles rarely leave their buffers.
+ *
+ * Run such an innermost loop with plain loads first, and only note whether any
+ * tile was not entirely in its buffer. If one was, put the variables the loop
+ * writes back to what they were and run it again with the checked loads. The
+ * loop must have no other effect, and must take the same path both times, so
+ * nothing in it that branches may depend on what it loads into matrices.
+ *
+ * The note is arithmetic, not a branch around the loads: the loop body stays
+ * one block, in which the loads of an iteration overlap the products of the
+ * one before.
+ *
+ * Only for devices where a stray read returns something instead of faulting.
+ */
+bool
+agx_nir_version_robust_cmat_loops(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE ||
+       !nir->info.cs.has_cooperative_matrix)
+      return false;
+
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      struct util_dynarray loops;
+      util_dynarray_init(&loops, NULL);
+      cmat_loops_in(&impl->body, &loops);
+      bool impl_progress = false;
+      util_dynarray_foreach(&loops, nir_loop *, loop) {
+         if (cmat_loop_try_version(impl, *loop)) {
+            impl_progress = true;
+            nir_progress(true, impl, nir_metadata_none);
+         }
+      }
+      util_dynarray_fini(&loops);
+      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+   return progress;
 }
 
 /* Replaces the length of every matrix agx_nir_lower_cmat() will take with the

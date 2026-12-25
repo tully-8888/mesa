@@ -8358,10 +8358,15 @@ g16_collect_escaping_def_cb(nir_def *def, void *state)
    return true;
 }
 
+/* cmat_versioned: agx_nir_version_robust_cmat_loops() has run a matrix loop
+ * without checks already and left a checked copy, for the case that a tile was
+ * not in its buffer. That copy never passes a check of the whole range.
+ */
 static bool
 g16_version_aligned_robust_loops(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
-   VkPipelineRobustnessBufferBehaviorEXT ubo_robust, bool soft_fault)
+   VkPipelineRobustnessBufferBehaviorEXT ubo_robust, bool soft_fault,
+   bool cmat_versioned)
 {
    if (nir->info.stage != MESA_SHADER_COMPUTE)
       return false;
@@ -8421,10 +8426,15 @@ g16_version_aligned_robust_loops(
       struct set *loop_blocks = _mesa_pointer_set_create(NULL);
       unsigned instr_count = 0;
       bool has_nonlocal_jump = false;
+      bool has_matmad = false;
       nir_foreach_block_in_cf_node(block, &loop->cf_node) {
          _mesa_set_add(loop_blocks, block);
          nir_foreach_instr(instr, block) {
             instr_count++;
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_cmat_muladd_agx)
+               has_matmad = true;
             if (instr->type == nir_instr_type_jump) {
                nir_jump_type jt = nir_instr_as_jump(instr)->type;
                if (jt == nir_jump_return || jt == nir_jump_halt)
@@ -8438,6 +8448,7 @@ g16_version_aligned_robust_loops(
       const unsigned min_saved_checks = soft_fault ? 8 : 4;
       if (instr_count == 0 || instr_count > max_loop_instrs ||
           total_cloned_instrs + instr_count > max_total_cloned ||
+          (has_matmad && cmat_versioned) ||
           has_nonlocal_jump || !after_loop || after_loop->predecessors.size == 0) {
          _mesa_set_destroy(loop_blocks, NULL);
          continue;
@@ -8883,7 +8894,7 @@ hk_nir_version_aligned_robust_loops(
    VkPipelineRobustnessBufferBehaviorEXT ubo_robust, bool soft_fault)
 {
    return g16_version_aligned_robust_loops(nir, ssbo_robust, ubo_robust,
-                                           soft_fault);
+                                           soft_fault, false);
 }
 
 bool
@@ -8891,7 +8902,8 @@ hk_nir_g16_version_aligned_robust_loops(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
    VkPipelineRobustnessBufferBehaviorEXT ubo_robust)
 {
-   return g16_version_aligned_robust_loops(nir, ssbo_robust, ubo_robust, false);
+   return g16_version_aligned_robust_loops(nir, ssbo_robust, ubo_robust, false,
+                                           false);
 }
 
 
@@ -13868,7 +13880,8 @@ hk_lazy_sparse_bda_enabled(const struct hk_device *dev, const nir_shader *nir)
 static void
 hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
                            const struct vk_pipeline_robustness_state *rs,
-                           bool optimize, bool lowered_push_const)
+                           bool optimize, bool lowered_push_const,
+                           bool cmat_versioned)
 {
    /* Before inserting bounds checks, we want to do a fair bit of optimization.
     * lower_load_global_constant_offset_instr has special optimizations for
@@ -13958,7 +13971,8 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
       if (merge_words) {
          bool versioned = false;
          NIR_PASS(versioned, nir, g16_version_aligned_robust_loops,
-                  rs->storage_buffers, rs->uniform_buffers, true);
+                  rs->storage_buffers, rs->uniform_buffers, true,
+                  cmat_versioned);
          if (versioned)
             NIR_PASS(_, nir, nir_opt_cse);
          if (rs->storage_buffers !=
@@ -13969,7 +13983,8 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
       } else if (soft_fault_select) {
          bool versioned = false;
          NIR_PASS(versioned, nir, g16_version_aligned_robust_loops,
-                  rs->storage_buffers, rs->uniform_buffers, true);
+                  rs->storage_buffers, rs->uniform_buffers, true,
+                  cmat_versioned);
          if (versioned)
             NIR_PASS(_, nir, nir_opt_cse);
          bool merged_stores = false;
@@ -13986,7 +14001,8 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
          if (isa_enc == AGX_ISA_ENCODING_AGX3B) {
             bool versioned = false;
             NIR_PASS(versioned, nir, g16_version_aligned_robust_loops,
-                     rs->storage_buffers, rs->uniform_buffers, false);
+                     rs->storage_buffers, rs->uniform_buffers, false,
+                     cmat_versioned);
             if (versioned)
                NIR_PASS(_, nir, nir_opt_cse);
          }
@@ -14149,7 +14165,7 @@ hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_ssbo);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo, ssbo_addr_format);
 
-   hk_lower_nir_buffer_bounds(dev, nir, rs, true, false);
+   hk_lower_nir_buffer_bounds(dev, nir, rs, true, false, false);
 
    /* Deferred sparse-buffer guards kept global/SSBO accesses as derefs during
     * hk_lower_nir_ex(), so lower any newly explicit 64-bit float global
@@ -14832,7 +14848,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    const enum agx_isa_encoding cmat_enc = agx_chip_isa_encoding(dev->dev.chip);
    const bool robust_cmat_ssbo = hk_cmat_robust_ssbo(
       (features & HK_FEAT_COOPERATIVE_MATRIX_ROBUST_BUFFER_ACCESS) != 0, rs);
-   bool cmat_lowered = false;
+   bool cmat_lowered = false, cmat_versioned = false;
    if (cmat_enc == AGX_ISA_ENCODING_AGX2) {
       const bool full_subgroups =
          nir->info.stage == MESA_SHADER_COMPUTE &&
@@ -14848,6 +14864,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       else
          NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat_sw, robust_cmat_ssbo);
    } else if (agx_chip_cooperative_matrix_supported(dev->dev.chip)) {
+      if (robust_cmat_ssbo && agx_has_soft_fault(&dev->dev))
+         NIR_PASS(cmat_versioned, nir, agx_nir_version_robust_cmat_loops);
       NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat,
                cmat_enc == AGX_ISA_ENCODING_AGX3B ||
                cmat_enc == AGX_ISA_ENCODING_AGX3C ||
@@ -15284,7 +15302,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
          !already_preprocessed || lowered_desc || lowered_global_io ||
          lowered_buf_io || lowered_complex;
       hk_lower_nir_buffer_bounds(dev, nir, rs, need_pre_bounds_opt,
-                                 lowered_push_const);
+                                 lowered_push_const, cmat_versioned);
    }
 
    if (nir->info.stage == MESA_SHADER_TASK || nir->info.stage == MESA_SHADER_MESH) {
