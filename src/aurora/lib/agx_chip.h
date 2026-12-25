@@ -422,7 +422,7 @@ enum agx_chip_quirk {
      AGX_RECORDS_M5 | AGX_RECORD_HAL300_NATIVE_CAPTURE,                        \
      AGX_QUIRKS_M5 | AGX_QUIRK_M5_PATHS, __VA_ARGS__)                          \
    X(G17S, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300, AGX_RECORDS_M5,  \
-     AGX_QUIRKS_M5, __VA_ARGS__)                                                           \
+     AGX_QUIRKS_M5 | AGX_QUIRK_M5_LAYER_OPERAND, __VA_ARGS__)                  \
    X(G17C, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300, AGX_RECORDS_M5,  \
      AGX_QUIRKS_M5 | AGX_QUIRK_M5_LAYER_OPERAND |                              \
         AGX_QUIRK_COMPUTE_KICK_PREEMPT, __VA_ARGS__)                                  \
@@ -1125,15 +1125,9 @@ agx_chip_m5_paths(enum agx_chip chip)
    return agx_chip_info(chip)->quirks & AGX_QUIRK_M5_PATHS;
 }
 
-/*
- * Whether an M5-form store to a layer of an array takes a layer operand. The
- * M5 Max (G17C) does, and its array descriptors keep the array form. The
- * other M5 parts store the layer as the z coordinate of a 3D store: the
- * shader packer (agx3_pack_binary.c), Borealis's image views and Gallium's
- * PBE read this one bit so they cannot disagree, and Borealis's store window
- * past 2048 slices (hk_nir_lower_descriptors()) follows the image view's
- * layers_as_3d choice. G18G (compiled as G17G) is outside agx_chip_g17_m5(),
- * which Borealis also requires; its layered stores are its owner's to settle.
+/* Array stores with a layer operand keep their array descriptors.
+ * Otherwise the compiler, Borealis and Gallium must all use 3D slices.
+ * The ISA encoding alone cannot distinguish these two forms.
  */
 static inline bool
 agx_chip_m5_layer_operand(enum agx_chip chip)
