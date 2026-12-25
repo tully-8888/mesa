@@ -382,6 +382,29 @@ TEST_F(MatrixAddresses, AddsOncePerAddress)
    }
 }
 
+/* A floating-point product may have been widened from byte loads. */
+TEST_F(MatrixAddresses, PreservesWideLoadSchedules)
+{
+   for (unsigned bits : {8u, 16u}) {
+      reset();
+      workgroup_starts();
+      struct loop l = begin(1);
+      nir_def *offset = nir_iadd(&b, l.counter, start_a[0]);
+      offset = nir_iadd(&b, offset, nir_load_subgroup_invocation(&b));
+      nir_def *value = nir_load_agx(
+         &b, 4, bits, base, offset,
+         .format = bits == 8 ? PIPE_FORMAT_R8_UINT : PIPE_FORMAT_R16_UINT);
+      nir_def *factor =
+         nir_replicate(&b, nir_u2u16(&b, nir_channel(&b, value, 0)), 8);
+      nir_def *product = nir_cmat_muladd_agx(
+         &b, factor, factor, l.accumulators[0], .src_type = nir_type_float16,
+         .src_type2 = nir_type_float16);
+      end(l, {nir_channel(&b, product, 0)}, false);
+      store_all(l, limit);
+      EXPECT_EQ(optimize(), bits == 8);
+   }
+}
+
 /* The shader may use the place of the lane after the loop as well */
 TEST_F(MatrixAddresses, KeepsValuesUsedAfterTheLoop)
 {
