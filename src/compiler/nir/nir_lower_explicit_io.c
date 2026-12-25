@@ -470,6 +470,17 @@ addr_format_needs_bounds_check(nir_address_format addr_format)
        addr_format == nir_address_format_64bit_bounded_global_64bit_offset);
 }
 
+/* A driver can check a group of SSBO loads before explicit IO lowering. */
+static bool
+access_needs_bounds_check(const nir_intrinsic_instr *intrin,
+                          nir_address_format addr_format)
+{
+   return addr_format_needs_bounds_check(addr_format) &&
+          !(intrin->intrinsic == nir_intrinsic_load_deref &&
+            (nir_intrinsic_access(intrin) & ACCESS_IN_BOUNDS) &&
+            nir_src_as_deref(intrin->src[0])->modes == nir_var_mem_ssbo);
+}
+
 static nir_def *
 addr_is_in_bounds(nir_builder *b, nir_def *addr,
                   nir_address_format addr_format, unsigned size)
@@ -719,7 +730,8 @@ build_explicit_io_load(nir_builder *b, nir_intrinsic_instr *intrin,
          break;
       case nir_var_mem_ssbo:
          if ((addr_format == nir_address_format_64bit_bounded_global ||
-       addr_format == nir_address_format_64bit_bounded_global_map) &&
+              addr_format == nir_address_format_64bit_bounded_global_map) &&
+             access_needs_bounds_check(intrin, addr_format) &&
              b->shader->options->has_load_global_bounded)
             op = nir_intrinsic_load_global_bounded;
          else if (addr_format_is_global(addr_format, mode))
@@ -884,7 +896,7 @@ build_explicit_io_load(nir_builder *b, nir_intrinsic_instr *intrin,
    assert(bit_size % 8 == 0);
 
    nir_def *result;
-   if (addr_format_needs_bounds_check(addr_format) &&
+   if (access_needs_bounds_check(intrin, addr_format) &&
        op != nir_intrinsic_load_global_constant_bounded &&
        op != nir_intrinsic_load_global_bounded) {
       /* We don't need to bounds-check global_(constant_)bounded because bounds
@@ -1599,7 +1611,7 @@ nir_lower_explicit_io_instr(nir_builder *b,
       (nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_ELEMENT) &&
       !(nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_COMPONENT);
    bool scalarize = vec_stride > scalar_size ||
-                    (addr_format_needs_bounds_check(addr_format) &&
+                    (access_needs_bounds_check(intrin, addr_format) &&
                      !robust_per_element);
 
    switch (intrin->intrinsic) {
