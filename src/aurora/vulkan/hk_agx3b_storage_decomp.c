@@ -2331,7 +2331,7 @@ emit_layout_entry(struct hk_cmd_buffer *cmd, struct hk_storage_batch *batch,
 
    if (any) {
       struct hk_cs *cs = storage_target_cs(cmd, target);
-      if (cs && agx_chip_uses_attachment_hints(dev->dev.chip))
+      if (cs && agx_uses_compute_attachments(&dev->dev))
          hk_drm_attachment_set_add(&cs->compute_attachments, base,
                                    layout->size_B);
       if (reset_only)

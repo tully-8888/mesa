@@ -26,6 +26,7 @@
 #include "hk_agx3_ioto_program_core.h"
 #include "aurora/genxml/agx3_cmdstream.h"
 #include "aurora/lib/agx3_compute_program_core.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "aurora/lib/agx_ppp_hal200_graphics_core.h"
 #include "aurora/lib/agx_ppp_hal300_graphics_core.h"
 #include "aurora/lib/agx_ppp_viewport_payload_core.h"
@@ -8961,7 +8962,7 @@ hk_flush_oq_pending(struct hk_cmd_buffer *cmd)
 static inline uint32_t
 hk_compute_attachment_limit(const struct hk_device *dev)
 {
-   if (!agx_chip_uses_attachment_hints(dev->dev.chip) ||
+   if (!agx_uses_compute_attachments(&dev->dev) ||
        !dev->dev.params.max_attachments)
       return 0;
 

@@ -117,6 +117,7 @@ hk_queue_flush_stream_write(enum agx_chip chip, uint8_t *storage, size_t size,
  * without one the command would take the set of the dispatch before it. */
 static inline void
 hk_queue_append_flush_lists(enum agx_chip chip, uint64_t features,
+                            bool compute_attachments,
                             struct util_dynarray *payload)
 {
    const struct drm_asahi_cmd_header empty = {
@@ -132,7 +133,7 @@ hk_queue_append_flush_lists(enum agx_chip chip, uint64_t features,
       util_dynarray_append(payload, resources);
    }
 
-   if (agx_chip_uses_attachment_hints(chip)) {
+   if (compute_attachments) {
       struct drm_asahi_cmd_header attachments = empty;
       attachments.cmd_type = DRM_ASAHI_SET_COMPUTE_ATTACHMENTS;
       util_dynarray_append(payload, attachments);
