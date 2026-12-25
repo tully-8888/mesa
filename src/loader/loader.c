@@ -862,8 +862,8 @@ out:
    return driver;
 }
 
-char *
-loader_get_driver_for_fd(int fd)
+static char *
+get_driver_for_fd(int fd, bool allow_zink_override)
 {
    char *driver;
 
@@ -874,7 +874,8 @@ loader_get_driver_for_fd(int fd)
     */
    if (__normal_user()) {
       const char *override = os_get_option("MESA_LOADER_DRIVER_OVERRIDE");
-      if (override && strlen(override))
+      if (override && strlen(override) &&
+          (allow_zink_override || strcmp(override, "zink")))
          return strdup(override);
    }
 
@@ -901,6 +902,18 @@ loader_get_driver_for_fd(int fd)
    }
 
    return driver;
+}
+
+char *
+loader_get_driver_for_fd(int fd)
+{
+   return get_driver_for_fd(fd, true);
+}
+
+char *
+loader_get_listed_driver_for_fd(int fd)
+{
+   return get_driver_for_fd(fd, false);
 }
 
 void
