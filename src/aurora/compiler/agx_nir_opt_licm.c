@@ -53,6 +53,9 @@ struct licm_estimate {
    unsigned live_halves;
    bool live_clean;
    struct util_dynarray *touched;
+
+   /* Count registers that a result takes over from its sources once */
+   bool take_over;
 };
 
 static bool
@@ -283,6 +286,42 @@ instr_is_enter_query(const nir_instr *instr)
              nir_intrinsic_enter_query_agx;
 }
 
+/* RA collects a vector where its scalars are, and adds a matrix product to its
+ * accumulator in place. Count the halves of the sources that the result of an
+ * instruction takes over like that, going by what is live after it.
+ */
+static unsigned
+taken_over_halves(const struct licm_estimate *est, const nir_instr *instr,
+                  const nir_def *def)
+{
+   unsigned halves = 0;
+
+   if (instr->type == nir_instr_type_alu) {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (!nir_op_is_vec(alu->op))
+         return 0;
+
+      for (unsigned i = 0; i < def->num_components; ++i) {
+         const nir_def *src = alu->src[i].src.ssa;
+         bool counted = BITSET_TEST(est->live, src->index);
+
+         for (unsigned j = 0; j < i; ++j)
+            counted |= alu->src[j].src.ssa == src;
+
+         if (!counted)
+            halves += est->halves[src->index];
+      }
+   } else if (instr->type == nir_instr_type_intrinsic) {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+      if (intr->intrinsic == nir_intrinsic_cmat_muladd_agx &&
+          !BITSET_TEST(est->live, intr->src[2].ssa->index))
+         halves = est->halves[intr->src[2].ssa->index];
+   }
+
+   return MIN2(halves, est->halves[def->index]);
+}
+
 static unsigned
 block_peak_instrs(struct licm_estimate *est, nir_block *block,
                   struct u_sparse_bitset *sparse_live_out,
@@ -337,6 +376,10 @@ block_peak_instrs(struct licm_estimate *est, nir_block *block,
       if (def && !BITSET_TEST(est->live, def->index) &&
           instr_is_enter_query(instr))
          dead_write = est->halves[def->index];
+      const unsigned taken_over =
+         est->take_over && def && BITSET_TEST(est->live, def->index)
+            ? taken_over_halves(est, instr, def)
+            : 0;
       switch (instr->type) {
       case nir_instr_type_alu: {
          nir_alu_instr *alu = nir_instr_as_alu(instr);
@@ -366,7 +409,7 @@ block_peak_instrs(struct licm_estimate *est, nir_block *block,
          nir_foreach_src(instr, gen_src, est);
          break;
       }
-      peak = MAX2(peak, est->live_halves + dead_write);
+      peak = MAX2(peak, est->live_halves + dead_write - taken_over);
       if (def && BITSET_TEST(est->live, def->index)) {
          BITSET_CLEAR(est->live, def->index);
          est->live_halves -= est->halves[def->index];
@@ -3580,6 +3623,72 @@ hoist_high_roi_cutsets_cf_list(nir_function_impl *impl,
    return progress;
 }
 
+/* Estimate the registers that a function needs, in halves. Lowers file_limit
+ * if the function has instructions that cannot use the whole register file.
+ */
+static unsigned
+estimate_impl_demand(nir_function_impl *impl, enum agx_isa_encoding encoding,
+                     bool take_over, unsigned *file_limit, unsigned *align)
+{
+   nir_metadata_require(impl, nir_metadata_block_index |
+                                 nir_metadata_dominance |
+                                 nir_metadata_live_defs);
+
+   void *mem_ctx = ralloc_context(NULL);
+   BITSET_DECLARE(stack_live, 4096);
+   BITSET_WORD *est_live =
+      impl->ssa_alloc <= 4096 ? stack_live
+                              : BITSET_RZALLOC(mem_ctx, impl->ssa_alloc);
+   struct licm_estimate est = {
+      .encoding = encoding,
+      .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
+      .mem_ctx = mem_ctx,
+      .live = est_live,
+      .ssa_alloc = impl->ssa_alloc,
+      .take_over = take_over,
+   };
+   scan_shader_ra_props(&est, impl, file_limit);
+
+   unsigned peak = 0;
+   struct util_dynarray tmp;
+   util_dynarray_init(&tmp, mem_ctx);
+   nir_foreach_block(block, impl) {
+      util_dynarray_clear(&tmp);
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_phi)
+            util_dynarray_append(&tmp, instr);
+      }
+      unsigned pk = block_peak_instrs(
+         &est, block, &block->live_out, NULL, util_dynarray_begin(&tmp),
+         util_dynarray_num_elements(&tmp, nir_instr *));
+      peak = MAX2(peak, pk);
+   }
+
+   *align = est.align;
+   ralloc_free(mem_ctx);
+   return peak + est.reserve;
+}
+
+/* Estimate the registers that the shader needs outside of its preamble, in
+ * halves, without what loop-invariant code motion keeps in reserve.
+ */
+unsigned
+agx_nir_register_demand(nir_shader *shader, enum agx_isa_encoding encoding)
+{
+   unsigned demand = 0;
+
+   nir_foreach_function_impl(impl, shader) {
+      if (!impl->function->is_preamble) {
+         unsigned limit = 256, align;
+         const unsigned peak =
+            estimate_impl_demand(impl, encoding, true, &limit, &align);
+         demand = MAX2(demand, peak);
+      }
+   }
+
+   return demand;
+}
+
 static bool
 agx_nir_opt_licm_high_roi_cutsets(nir_shader *shader,
                                   enum agx_isa_encoding encoding,
@@ -3602,18 +3711,6 @@ agx_nir_opt_licm_high_roi_cutsets(nir_shader *shader,
 
       /* Compute the function's initial occupancy ceiling once so greedy
        * hoisting never crosses an occupancy cliff or exceeds `budget`. */
-      void *mem_ctx = ralloc_context(NULL);
-      BITSET_DECLARE(stack_live, 4096);
-      BITSET_WORD *est_live =
-         impl->ssa_alloc <= 4096 ? stack_live
-                                 : BITSET_RZALLOC(mem_ctx, impl->ssa_alloc);
-      struct licm_estimate est = {
-         .encoding = encoding,
-         .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
-         .mem_ctx = mem_ctx,
-         .live = est_live,
-         .ssa_alloc = impl->ssa_alloc,
-      };
       const unsigned max_file =
          encoding == AGX_ISA_ENCODING_AGX3B ? AGX3B_NUM_REGS : 256u;
       unsigned impl_limit = MIN2(budget, max_file);
@@ -3622,34 +3719,19 @@ agx_nir_opt_licm_high_roi_cutsets(nir_shader *shader,
                            encoding == AGX_ISA_ENCODING_AGX3B
                               ? AGX_AGX3B_RT_REGISTER_BUDGET
                               : AGX_M5_RT_REGISTER_BUDGET);
-      scan_shader_ra_props(&est, impl, &impl_limit);
+      unsigned align;
+      const unsigned func_demand =
+         estimate_impl_demand(impl, encoding, false, &impl_limit, &align);
+      const unsigned base_demand = ALIGN_POT(func_demand, align);
 
-      unsigned func_base = 0;
-      struct util_dynarray tmp;
-      util_dynarray_init(&tmp, mem_ctx);
-      nir_foreach_block(block, impl) {
-         util_dynarray_clear(&tmp);
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_phi)
-               util_dynarray_append(&tmp, instr);
-         }
-         unsigned pk = block_peak_instrs(
-            &est, block, &block->live_out, NULL, util_dynarray_begin(&tmp),
-            util_dynarray_num_elements(&tmp, nir_instr *));
-         func_base = MAX2(func_base, pk);
-      }
-
-      const unsigned limit =
-         ROUND_DOWN_TO(MIN2(impl_limit, max_file), est.align);
-      const unsigned base_demand = ALIGN_POT(func_base + est.reserve, est.align);
+      const unsigned limit = ROUND_DOWN_TO(MIN2(impl_limit, max_file), align);
       const unsigned occ_max =
          base_demand <= limit
             ? MIN2(limit,
                    ROUND_DOWN_TO(
                       agx_occupancy_for_register_count(base_demand).max_registers,
-                      est.align))
+                      align))
             : 0u;
-      ralloc_free(mem_ctx);
 
       if (occ_max == 0) {
          nir_no_progress(impl);
