@@ -25,11 +25,14 @@ are four consecutive places in memory: a row-major A, a column-major B with
 `transpose_b` and a row-major B without it are then two four-element loads
 each, with no selects or moves. A column-major A is four two-element loads.
 
-The compiler relabels K for all of a shader's 16x16 16-bit A and B operands
-or for none (`k_relabel_legal()`), and only where they are reached by nothing
-but `coopMatLoad`, products, construction, copies and elementwise operations:
-no store, element access, conversion, transpose, bitcast, tensor access or
-call. B takes the `transpose_b` layout where all its loads are column-major.
+The compiler tries to relabel K for all 16x16 A and B operands with 8-bit
+or 16-bit elements together. If that fails, it tries the 16-bit operands
+alone, then the 8-bit operands alone. This probe covers the 16-bit layouts.
+
+`k_relabel_legal()` requires both operands of each product to use the same
+K order. A store, element access, conversion, transpose, bitcast, reduction,
+tensor access or call that exposes that order rules out relabelling. B uses
+`transpose_b` when all B loads of its element size are column-major.
 
 ## Build
 
