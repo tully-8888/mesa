@@ -476,6 +476,7 @@ rewrite_loop(nir_builder *b, nir_loop *nloop, void *mem_ctx)
    memset(loop.fixed, 0xff,
           BITSET_WORDS(b->impl->ssa_alloc) * sizeof(BITSET_WORD));
 
+   bool byte_inputs = false;
    struct util_dynarray addresses;
    util_dynarray_init(&addresses, mem_ctx);
 
@@ -493,12 +494,21 @@ rewrite_loop(nir_builder *b, nir_loop *nloop, void *mem_ctx)
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          struct address address = {0};
 
-         if (intr->intrinsic == nir_intrinsic_load_agx)
-            address.src = &intr->src[1];
-         else if (intr->intrinsic == nir_intrinsic_store_agx)
-            address.src = &intr->src[2];
-         else
+         switch (intr->intrinsic) {
+         case nir_intrinsic_cmat_muladd_agx:
+            byte_inputs |=
+               nir_alu_type_get_type_size(nir_intrinsic_src_type(intr)) == 8;
             continue;
+         case nir_intrinsic_load_agx:
+            byte_inputs |= intr->def.bit_size == 8;
+            address.src = &intr->src[1];
+            break;
+         case nir_intrinsic_store_agx:
+            address.src = &intr->src[2];
+            break;
+         default:
+            continue;
+         }
 
          if (address.src->ssa->bit_size != 32 ||
              !split_address(&address.sum, &loop, address.src->ssa))
@@ -508,7 +518,12 @@ rewrite_loop(nir_builder *b, nir_loop *nloop, void *mem_ctx)
       }
    }
 
-   if (!util_dynarray_num_elements(&addresses, struct address))
+   /* INT8 products and FP8 widened in software spend enough of the loop
+    * on address arithmetic to pay for this. With half-width products fed
+    * by wide loads or native conversions, a shorter loop can instead lose
+    * overlap between loads and multiplies.
+    */
+   if (!byte_inputs || !util_dynarray_num_elements(&addresses, struct address))
       return false;
 
    /* The array is complete, so pointers into it are stable. */
