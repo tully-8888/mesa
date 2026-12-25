@@ -1232,6 +1232,112 @@ TEST(AGX3Cmat, Int8ElementAccessKeepsF16Relabelled)
    glsl_type_singleton_decref();
 }
 
+/* Sums of 16x16 products are kept in FP32, which the GEMM adds in, and rounded
+ * to the type of their matrix once. Where they would take too many registers,
+ * or NoContraction asks for every rounding, an FP16 sum takes one ALU add per
+ * element and product. */
+TEST(AGX3Cmat, Gemm16SumsAreRoundedOnce)
+{
+   glsl_type_singleton_init_or_ref();
+
+   struct Case {
+      enum glsl_base_type type;
+      unsigned sums;
+      bool no_contraction;
+      bool wide;
+   } cases[] = {
+      {GLSL_TYPE_FLOAT16, 1, false, true},
+      {GLSL_TYPE_FLOAT16, 8, false, true},
+      {GLSL_TYPE_FLOAT16, 9, false, false},
+      {GLSL_TYPE_FLOAT16, 1, true, false},
+      {GLSL_TYPE_BFLOAT16, 8, false, true},
+      {GLSL_TYPE_BFLOAT16, 9, false, false},
+      {GLSL_TYPE_BFLOAT16, 1, true, false},
+   };
+
+   for (const auto &tc : cases) {
+      SCOPED_TRACE(testing::Message()
+                   << glsl_base_type_bit_size(tc.type) << "-bit type "
+                   << tc.type << ", " << tc.sums << " sums, NoContraction "
+                   << tc.no_contraction);
+      nir_builder b = cmat16_builder();
+      nir_def *addr = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
+      auto pointer = [&](unsigned offs) {
+         return &nir_build_deref_cast(&b, nir_iadd_imm(&b, addr, offs),
+                                      nir_var_mem_global,
+                                      glsl_scalar_type(tc.type), 2)
+                    ->def;
+      };
+      nir_def *stride = nir_imm_int(&b, 16);
+      nir_def *ma = cmat16_var(&b, tc.type, GLSL_CMAT_USE_A);
+      nir_def *mb = cmat16_var(&b, tc.type, GLSL_CMAT_USE_B);
+      nir_cmat_load(&b, ma, pointer(0), stride, GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_load(&b, mb, pointer(512), stride,
+                    GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      const unsigned products = 3;
+      for (unsigned i = 0; i < tc.sums; ++i) {
+         nir_def *sum = cmat16_var(&b, tc.type, GLSL_CMAT_USE_ACCUMULATOR);
+         nir_cmat_load(&b, sum, pointer(1024 + 512 * i), stride,
+                       GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+         for (unsigned p = 0; p < products; ++p) {
+            nir_def *result =
+               cmat16_var(&b, tc.type, GLSL_CMAT_USE_ACCUMULATOR);
+            nir_cmat_muladd(&b, result, ma, mb, sum,
+                            .fp_math_ctrl = tc.no_contraction
+                                               ? nir_fp_exact
+                                               : nir_fp_fast_math);
+            nir_cmat_copy(&b, sum, result);
+         }
+         nir_cmat_store(&b, pointer(1024 + 512 * i), sum, stride,
+                        GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      }
+
+      nir_shader *nir = b.shader;
+      ASSERT_TRUE(agx_nir_lower_cmat(nir, true, false, true, false));
+      nir_validate_shader(nir, "after agx_nir_lower_cmat sums");
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+
+      const bool f16 = tc.type == GLSL_TYPE_FLOAT16;
+      unsigned muladds = 0, chained = 0, zero_sums = 0;
+      unsigned widened = 0, rounded = 0, added = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               const unsigned n = alu->def.num_components;
+               widened += alu->op == (f16 ? nir_op_f2f32 : nir_op_bf2f) ? n : 0;
+               rounded += alu->op == (f16 ? nir_op_f2f16 : nir_op_f2bf) ? n : 0;
+               added += alu->op == nir_op_fadd ? n : 0;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_cmat_muladd_agx)
+               continue;
+            ++muladds;
+            EXPECT_EQ(intr->def.bit_size, 32u);
+            EXPECT_EQ(intr->src[2].ssa->bit_size, 32u);
+            nir_intrinsic_instr *sum = nir_src_as_intrinsic(intr->src[2]);
+            chained += sum && sum->intrinsic == nir_intrinsic_cmat_muladd_agx;
+            zero_sums += nir_src_is_const(intr->src[2]) &&
+                         nir_src_comp_as_uint(intr->src[2], 0) == 0;
+         }
+      }
+      const unsigned all = tc.sums * products, lane = 256 / 32;
+      EXPECT_EQ(muladds, all);
+      EXPECT_EQ(chained, tc.wide ? tc.sums * (products - 1) : 0u);
+      EXPECT_EQ(widened, (tc.wide ? tc.sums : all) * lane);
+      EXPECT_EQ(rounded, (tc.wide ? tc.sums : all) * lane);
+      EXPECT_EQ(added, !tc.wide && f16 ? all * lane : 0u);
+      EXPECT_EQ(zero_sums, !tc.wide && f16 ? all : 0u);
+      ralloc_free(nir);
+   }
+
+   glsl_type_singleton_decref();
+}
+
 namespace {
 
 /* Lowers a 16x16 row-major load of an A operand from shared memory, through

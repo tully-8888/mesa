@@ -1077,9 +1077,16 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
                           input == GLSL_TYPE_FLOAT16 &&
                           input_b == GLSL_TYPE_FLOAT16 &&
                           accum == GLSL_TYPE_FLOAT16;
-      nir_def *c = load_matrix(b, intr->src[3]);
+      /* An ALU add takes an f16 and an f32 source and rounds its result to f16
+       * in one instruction. So where the GEMM cannot accumulate in f16, let it
+       * give the product alone and add that to the sum here: half of the
+       * conversions, and no f32 copy of the sum. */
+      const bool add_product = accum == GLSL_TYPE_FLOAT16 && !mma8;
+      nir_def *sum = load_matrix(b, intr->src[3]);
       if (!native)
-         c = convert_matrix_value(b, c, accum, GLSL_TYPE_FLOAT, false);
+         sum = convert_matrix_value(b, sum, accum, GLSL_TYPE_FLOAT, false);
+      nir_def *c = add_product
+         ? nir_imm_zero(b, sum->num_components, sum->bit_size) : sum;
       const nir_alu_type src_type =
          input == GLSL_TYPE_BFLOAT16 ? nir_type_uint16 :
          input == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_float16;
@@ -1092,6 +1099,8 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
                                .src_type2 = src_type2,
                                .saturate = b_transposed(matrix_desc(intr->src[2]))
                                               ? AGX3_CMAT_MULADD_TRANSPOSE_B : 0);
+      if (add_product)
+         value = nir_fadd(b, sum, value);
       if (!native)
          value = convert_matrix_value(b, value, GLSL_TYPE_FLOAT, result, false);
       store_matrix(b, intr->src[0], value);
@@ -1181,6 +1190,244 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
    return true;
 }
 
+/*
+ * Sums of 16x16 products in FP32.
+ *
+ * The 16x16 GEMM adds in FP32. For an FP16 accumulator, lower_matrix_instr()
+ * adds each product to the sum outside of it, 8 instructions per lane. A BF16
+ * one is widened before and rounded after the product, 16 of them. But most
+ * products only hand their result to the next one. Vulkan leaves the internal
+ * precision of OpCooperativeMatrixMulAddKHR to the implementation, and lets
+ * it combine operations with fewer rounding steps unless they are decorated
+ * NoContraction. So the variables that carry a sum from product to product
+ * hold it in FP32, and whatever else reads them gets it rounded to the type
+ * the shader gave them.
+ */
+struct cmat_sum {
+   struct cmat_sum *same; /* another of the variables copied to each other */
+   unsigned regs;         /* what a lane needs for the largest one in FP32 */
+   bool result;           /* a product writes one of them, */
+   bool addend;           /* and a product adds to one of them */
+   bool fixed;            /* something needs them as they are */
+};
+
+/* A thread has 120 registers. Sums twice as wide pay off only while they leave
+ * room for the operands and for enough threads: this is a kernel of 2x4 output
+ * matrices. One of 4x4 cannot keep its sums in FP32 without spilling them.
+ */
+#define CMAT_SUM_MAX_REGS 64
+
+static struct cmat_sum *
+find_cmat_sum(struct hash_table *sums, nir_src src)
+{
+   nir_variable *var =
+      nir_src_is_deref(src)
+         ? nir_deref_instr_get_variable(nir_src_as_deref(src))
+         : NULL;
+   if (!var ||
+       !(var->data.mode & (nir_var_function_temp | nir_var_shader_temp)))
+      return NULL;
+   struct hash_entry *entry = _mesa_hash_table_search(sums, var);
+   struct cmat_sum *sum = entry ? entry->data : NULL;
+   if (!sum) {
+      const struct glsl_type *type = glsl_without_array(var->type);
+      if (!glsl_type_is_cmat(type))
+         return NULL;
+      const struct glsl_cmat_description desc =
+         *glsl_get_cmat_description(type);
+      if (desc.use != GLSL_CMAT_USE_ACCUMULATOR || desc.rows != 16 ||
+          desc.cols != 16 || desc.scope != SCOPE_SUBGROUP ||
+          (desc.element_type != GLSL_TYPE_FLOAT16 &&
+           desc.element_type != GLSL_TYPE_BFLOAT16))
+         return NULL;
+      sum = rzalloc(sums, struct cmat_sum);
+      sum->same = sum;
+      const unsigned elements = glsl_type_is_array(var->type)
+                                   ? glsl_get_aoa_size(var->type) : 1;
+      sum->regs = lane_elements(desc) * MIN2(elements, CMAT_SUM_MAX_REGS + 1);
+      _mesa_hash_table_insert(sums, var, sum);
+   }
+   while (sum->same != sum)
+      sum = sum->same = sum->same->same;
+   return sum;
+}
+
+static bool
+fix_cmat_sum(nir_src *src, void *sums)
+{
+   struct cmat_sum *sum = find_cmat_sum(sums, *src);
+   if (sum)
+      sum->fixed = true;
+   return true;
+}
+
+static void
+gather_cmat_sums(nir_instr *instr, struct hash_table *sums)
+{
+   if (instr->type == nir_instr_type_deref) {
+      if (nir_instr_as_deref(instr)->deref_type == nir_deref_type_cast)
+         nir_foreach_src(instr, fix_cmat_sum, sums);
+      return;
+   }
+   nir_intrinsic_instr *intr = instr->type == nir_instr_type_intrinsic
+                                  ? nir_instr_as_intrinsic(instr) : NULL;
+   switch (intr ? intr->intrinsic : nir_num_intrinsics) {
+   case nir_intrinsic_cmat_muladd: {
+      struct cmat_sum *result = find_cmat_sum(sums, intr->src[0]);
+      struct cmat_sum *addend = find_cmat_sum(sums, intr->src[3]);
+      const bool exact = nir_intrinsic_fp_math_ctrl(intr) & nir_fp_exact;
+      if (result) {
+         result->result = true;
+         result->fixed |= exact;
+      }
+      if (addend) {
+         addend->addend = true;
+         addend->fixed |= exact;
+      }
+      break;
+   }
+   case nir_intrinsic_cmat_copy: {
+      struct cmat_sum *dst = find_cmat_sum(sums, intr->src[0]);
+      struct cmat_sum *src = find_cmat_sum(sums, intr->src[1]);
+      if (dst && src && dst != src) {
+         src->same = dst;
+         dst->regs = MAX2(dst->regs, src->regs);
+         dst->result |= src->result;
+         dst->addend |= src->addend;
+         dst->fixed |= src->fixed;
+      }
+      break;
+   }
+   case nir_intrinsic_cmat_construct:
+   case nir_intrinsic_cmat_load:
+   case nir_intrinsic_cmat_store:
+   case nir_intrinsic_cmat_convert:
+   case nir_intrinsic_cmat_unary_op:
+   case nir_intrinsic_cmat_binary_op:
+   case nir_intrinsic_cmat_scalar_op:
+   case nir_intrinsic_cmat_bitcast:
+   case nir_intrinsic_cmat_extract:
+   case nir_intrinsic_cmat_insert:
+   case nir_intrinsic_cmat_transpose:
+      break;
+   default:
+      nir_foreach_src(instr, fix_cmat_sum, sums);
+      break;
+   }
+}
+
+static bool
+sum_widens(const struct cmat_sum *sum)
+{
+   return sum && sum->result && sum->addend && !sum->fixed;
+}
+
+static const struct glsl_type *
+fp32_matrix_type(const struct glsl_type *type)
+{
+   if (glsl_type_is_array(type)) {
+      return glsl_array_type(fp32_matrix_type(glsl_get_array_element(type)),
+                             glsl_get_length(type),
+                             glsl_get_explicit_stride(type));
+   }
+   struct glsl_cmat_description desc = *glsl_get_cmat_description(type);
+   desc.element_type = GLSL_TYPE_FLOAT;
+   return glsl_cmat_type(&desc);
+}
+
+/* Give the matrix source `s` of `intr` a variable of type `type` of its own,
+ * converted from (or, for a result, to) the variable it is now.
+ */
+static void
+convert_matrix_src(nir_builder *b, nir_intrinsic_instr *intr, unsigned s,
+                   const struct glsl_type *type)
+{
+   nir_def *var = intr->src[s].ssa;
+   const bool result = s == 0 && intr->intrinsic != nir_intrinsic_cmat_extract;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *own = &nir_build_deref_var(
+      b, nir_local_variable_create(b->impl, type, "cmat_sum"))->def;
+   nir_src_rewrite(&intr->src[s], own);
+   if (result)
+      b->cursor = nir_after_instr(&intr->instr);
+   nir_cmat_convert(b, result ? var : own, result ? own : var,
+                    .fp_math_ctrl = nir_fp_exact);
+}
+
+static void
+widen_cmat_sums(nir_shader *nir)
+{
+   struct hash_table *sums = _mesa_pointer_hash_table_create(NULL);
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            gather_cmat_sums(instr, sums);
+      }
+   }
+   unsigned regs = 0;
+   hash_table_foreach(sums, entry) {
+      const struct cmat_sum *sum = entry->data;
+      if (sum->same == sum && sum_widens(sum)) {
+         regs += sum->regs;
+         if (regs > CMAT_SUM_MAX_REGS)
+            break;
+      }
+   }
+   if (regs == 0 || regs > CMAT_SUM_MAX_REGS) {
+      _mesa_hash_table_destroy(sums, NULL);
+      return;
+   }
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            bool wide[NIR_INTRINSIC_MAX_INPUTS] = {0};
+            const unsigned srcs = nir_intrinsic_infos[intr->intrinsic].num_srcs;
+            for (unsigned s = 0; s < srcs; ++s)
+               wide[s] = sum_widens(find_cmat_sum(sums, intr->src[s]));
+            if (intr->intrinsic == nir_intrinsic_cmat_muladd) {
+               /* A product takes its addend and its result in one type. */
+               if (wide[0] != wide[3]) {
+                  const unsigned s = wide[0] ? 3 : 0;
+                  convert_matrix_src(
+                     &b, intr, s,
+                     fp32_matrix_type(nir_src_as_deref(intr->src[s])->type));
+               }
+            } else if (intr->intrinsic != nir_intrinsic_cmat_copy ||
+                       wide[0] != wide[1]) {
+               for (unsigned s = 0; s < srcs; ++s) {
+                  if (wide[s])
+                     convert_matrix_src(&b, intr, s,
+                                        nir_src_as_deref(intr->src[s])->type);
+               }
+            }
+         }
+      }
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            if (sum_widens(find_cmat_sum(sums, nir_src_for_ssa(&deref->def))))
+               deref->type = fp32_matrix_type(deref->type);
+         }
+      }
+   }
+   hash_table_foreach(sums, entry) {
+      nir_variable *var = (nir_variable *)entry->key;
+      struct cmat_sum *sum = entry->data;
+      while (sum->same != sum)
+         sum = sum->same;
+      if (sum_widens(sum))
+         var->type = fp32_matrix_type(var->type);
+   }
+   _mesa_hash_table_destroy(sums, NULL);
+}
+
 /* gemm16: whether the hardware has the 16x16 GEMM; without it a 16x16 matrix
  * is four 8x8 tiles (tiled16).
  */
@@ -1190,6 +1437,8 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
 {
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
       return false;
+   if (gemm16)
+      widen_cmat_sums(nir);
    tiled16 = !gemm16;
    /* Every candidate if possible, else those of one element size: matrices of
     * the other size that need the usual layout do not hold these back. */
