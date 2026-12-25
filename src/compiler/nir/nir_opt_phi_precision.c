@@ -195,6 +195,42 @@ op_to_type(nir_op op)
    return nir_alu_type_get_base_type(nir_op_infos[op].output_type);
 }
 
+/* Returns whether getting from one block to the other leaves a loop */
+static bool
+leaves_loop(const nir_block *from, const nir_block *to)
+{
+   const nir_cf_node *loop = from->cf_node.parent;
+   while (loop && loop->type != nir_cf_node_loop)
+      loop = loop->parent;
+
+   if (!loop)
+      return false;
+
+   const nir_cf_node *outer = to->cf_node.parent;
+   while (outer && outer != loop)
+      outer = outer->parent;
+
+   return !outer;
+}
+
+/* A phi source can be defined in a loop that ends before the phi, for example
+ * the final value of a sum. A conversion next to the definition would run in
+ * every iteration although only the last result is used. That is free if
+ * nothing else needs the wide value or if the conversion folds away.
+ */
+static bool
+narrowing_adds_work_to_loop(const nir_phi_instr *phi, const nir_phi_src *src)
+{
+   nir_instr *instr = nir_def_instr(src->src.ssa);
+   unsigned bit_size;
+
+   return leaves_loop(instr->block, phi->instr.block) &&
+          !list_is_singular(&src->src.ssa->uses) &&
+          instr->type != nir_instr_type_load_const &&
+          instr->type != nir_instr_type_undef &&
+          widening_conversion_op(instr, &bit_size) == INVALID_OP;
+}
+
 /* Try to move narrowing instructions consuming the phi into the phi's
  * sources to reduce the phi's precision:
  */
@@ -228,6 +264,13 @@ try_move_narrowing_dst(nir_builder *b, nir_phi_instr *phi)
    if (op == INVALID_OP)
       return false;
 
+   /* Phis right after a loop have no place behind it for the conversion: */
+   nir_foreach_phi_src(src, phi) {
+      if (narrowing_adds_work_to_loop(phi, src) &&
+          leaves_loop(src->pred, phi->instr.block))
+         return false;
+   }
+
    /* construct replacement phi instruction: */
    nir_phi_instr *new_phi = nir_phi_instr_create(b->shader);
    nir_def_init(&new_phi->instr, &new_phi->def,
@@ -236,8 +279,13 @@ try_move_narrowing_dst(nir_builder *b, nir_phi_instr *phi)
 
    /* Push the conversion into the new phi sources: */
    nir_foreach_phi_src(src, phi) {
-      /* insert new conversion instr in block of original phi src: */
-      b->cursor = nir_after_instr_and_phis(nir_def_instr(src->src.ssa));
+      /* insert new conversion instr in block of original phi src, or behind
+       * the loop that computes it:
+       */
+      if (narrowing_adds_work_to_loop(phi, src))
+         b->cursor = nir_after_block_before_jump(src->pred);
+      else
+         b->cursor = nir_after_instr_and_phis(nir_def_instr(src->src.ssa));
       nir_def *old_src = src->src.ssa;
       nir_def *new_src = nir_build_alu(b, op, old_src, NULL, NULL, NULL);
 
