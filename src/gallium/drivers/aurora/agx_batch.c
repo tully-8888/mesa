@@ -1071,6 +1071,14 @@ agx_get_compute_batch(struct agx_context *ctx)
 
    struct pipe_framebuffer_state key = {.width = AGX_COMPUTE_BATCH_WIDTH};
    ctx->batch = agx_get_batch_for_framebuffer(ctx, &key);
+
+   /* launch_grid flushes a stream that gets full, but the driver's own kernels
+    * do not look, and one application command can launch several of them. */
+   if (unlikely(ctx->batch && agx_compute_stream_full(ctx->batch))) {
+      agx_flush_batch_for_reason(ctx, ctx->batch, "CDM overfull");
+      ctx->batch = agx_get_batch_for_framebuffer(ctx, &key);
+   }
+
    return ctx->batch;
 }
 

@@ -311,6 +311,19 @@ check_shim_paths(void)
       CHECK(agx_resource_valid(agx_resource(tex3d), 0));
 
       pctx->flush(pctx, NULL, 0);
+
+      /* More copies than one command stream holds: the batch must be flushed
+       * in time, as a stream that overflows loses all of them. */
+      const struct pipe_box line = {.width = 64, .height = 1, .depth = 1};
+      struct pipe_resource *small = screen->resource_create(screen, &buf_templ);
+      CHECK(small != NULL);
+      for (unsigned i = 0; i < 12000; ++i) {
+         pctx->resource_copy_region(pctx, small, 0, 0, 0, 0, pbo, 0, &line);
+         CHECK(ctx->batch != NULL && !ctx->batch->native_rejected);
+      }
+      pctx->flush(pctx, NULL, 0);
+      pipe_resource_reference(&small, NULL);
+
       pipe_resource_reference(&tex3d, NULL);
       pipe_resource_reference(&pbo, NULL);
    }

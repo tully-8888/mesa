@@ -2481,6 +2481,13 @@ agx_batch_alloc_failed(struct agx_batch *batch)
    return batch->pool.failed || batch->pipeline_pool.failed;
 }
 
+/* Reserve room for all internal kernels of a draw or dispatch. */
+static inline bool
+agx_compute_stream_full(const struct agx_batch *batch)
+{
+   return batch->cdm.bo && batch->cdm.end - batch->cdm.current < 0x10000;
+}
+
 struct agx_batch *agx_get_batch(struct agx_context *ctx);
 struct agx_batch *agx_get_compute_batch(struct agx_context *ctx);
 void agx_batch_reset(struct agx_context *ctx, struct agx_batch *batch);

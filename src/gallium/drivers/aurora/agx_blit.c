@@ -1582,20 +1582,21 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
 
    agx_finish_late_resolve(agx_context(pctx));
 
-   if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
+   const bool buffers =
+      dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER;
+
+   if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) && !buffers &&
        util_res_sample_count(src) <= 1) {
-      /* M5 copies buffers and single-sample images through transfer maps,
-       * which synchronize with the GPU. The kernels that copy buffers on the
-       * other chips are refused there (agx_launch_precomp). Maps cannot copy a
-       * multisampled image: its map is a resolved image with one sample per
-       * pixel, so all samples of a pixel would come out equal. The blit below
-       * copies each sample. */
+      /* M5 copies single-sample images through transfer maps, which
+       * synchronize with the GPU. Maps cannot copy a multisampled image: its
+       * map is a resolved image with one sample per pixel, so all samples of a
+       * pixel would come out equal. The blit below copies each sample. */
       util_resource_copy_region(pctx, dst, dst_level, dstx, dsty, dstz, src,
                                 src_level, src_box);
       return;
    }
 
-   if (dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER) {
+   if (buffers) {
       assert(dst->format == src->format);
       if (dst->format != src->format ||
           (unsigned)dst->format >= PIPE_FORMAT_COUNT ||

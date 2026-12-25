@@ -13196,6 +13196,22 @@ agx_m5_precomp_statistics(enum libagx_program program)
           program == LIBAGX_INCREMENT_IA_RESTART;
 }
 
+/* The kernels that fill and copy buffers. They take nothing but their
+ * arguments, and Borealis launches the same ones on M5. */
+static bool
+agx_m5_precomp_transfer(enum libagx_program program)
+{
+   switch (program) {
+   case LIBAGX_FILL:
+   case LIBAGX_FILL_UINT4:
+   case LIBAGX_COPY_UCHAR:
+   case LIBAGX_COPY_UINT4:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static bool
 agx_m5_precomp_admitted(enum libagx_program program, bool in_tess)
 {
@@ -13557,12 +13573,13 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
       return;
    }
 
-   /* M5 launches AVD video decode and statistics kernels (independent of GPU
-    * tessellation) and the tessellation/geometry kernels (as hk does), refusing
-    * the batch for every other one instead of dereferencing a missing program
-    * on the AGX2 path below. */
+   /* M5 launches the buffer fill and copy, AVD video decode and statistics
+    * kernels (independent of GPU tessellation) and the tessellation/geometry
+    * kernels. Refuse the batch for every other program instead of
+    * dereferencing a missing program on the AGX2 path below. */
    if (agx_chip_g17_m5(dev->chip)) {
-      if (cs && (agx_m5_precomp_video_decode(program) ||
+      if (cs && (agx_m5_precomp_transfer(program) ||
+                 agx_m5_precomp_video_decode(program) ||
                  agx_m5_precomp_statistics(program) ||
                  (agx_m5_gpu_tess(batch->ctx) &&
                   agx_m5_precomp_admitted(program, batch->ctx->in_tess))))
@@ -18524,7 +18541,7 @@ static bool
 agx_m5_compute_stream_full(const struct agx_batch *batch)
 {
    return agx_chip_g17_m5(agx_device(batch->ctx->base.screen)->chip) &&
-          batch->cdm.bo && batch->cdm.end - batch->cdm.current < 0x10000;
+          agx_compute_stream_full(batch);
 }
 
 /* Whether a kernel counts the input assembly statistics of this draw. It runs
@@ -24655,19 +24672,9 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 
    batch->uniforms.tables[AGX_SYSVAL_TABLE_GRID] = 0;
 
-   /* If the next dispatch might overflow, flush now. It can come after an
-    * in-place decompression for each of its textures and images. TODO: If this
-    * is ever hit in practice, we can use CDM stream links.
-    */
-   size_t dispatch_upper_bound =
-      AGX_CDM_LAUNCH_WORD_0_LENGTH + AGX_CDM_LAUNCH_WORD_1_LENGTH +
-      AGX_CDM_UNK_G14X_LENGTH + AGX_CDM_INDIRECT_LENGTH +
-      AGX_CDM_GLOBAL_SIZE_LENGTH + AGX_CDM_LOCAL_SIZE_LENGTH +
-      AGX_CDM_BARRIER_LENGTH;
-   dispatch_upper_bound *=
-      1 + PIPE_MAX_SHADER_SAMPLER_VIEWS + PIPE_MAX_SHADER_IMAGES;
-
-   if (batch->cdm.current + dispatch_upper_bound >= batch->cdm.end)
+   /* Flush at the same threshold as agx_get_compute_batch() so callers
+    * tracking resources across consecutive launches see the rollover. */
+   if (unlikely(agx_compute_stream_full(batch)))
       agx_flush_batch_for_reason(ctx, batch, "CDM overfull");
 }
 
