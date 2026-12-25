@@ -66,6 +66,12 @@ loader_get_pci_id_for_fd(int fd, int *vendor_id, int *chip_id);
 char *
 loader_get_driver_for_fd(int fd);
 
+/* The same for a list of all devices, in which zink has entries of its own:
+ * MESA_LOADER_DRIVER_OVERRIDE=zink does not hide a GPU's own driver there.
+ */
+char *
+loader_get_listed_driver_for_fd(int fd);
+
 void *
 loader_open_driver_lib(const char *driver_name,
                        const char *lib_suffix,

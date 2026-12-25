@@ -119,8 +119,13 @@ get_nctx_caps(int fd, struct virgl_renderer_capset_drm *caps)
    return drmIoctl(fd, DRM_IOCTL_VIRTGPU_GET_CAPS, &args);
 }
 
+/* listed: the device is an entry of pipe_loader_probe(), which lists zink
+ * separately. A desktop that runs GL through zink
+ * (MESA_LOADER_DRIVER_OVERRIDE=zink) must not lose its GPU in OpenCL.
+ */
 static bool
-pipe_loader_drm_probe_fd_nodup(struct pipe_loader_device **dev, int fd, bool zink)
+pipe_loader_drm_probe_fd_nodup(struct pipe_loader_device **dev, int fd, bool zink,
+                               bool listed)
 {
    struct pipe_loader_drm_device *ddev = CALLOC_STRUCT(pipe_loader_drm_device);
    int vendor_id, chip_id;
@@ -140,6 +145,8 @@ pipe_loader_drm_probe_fd_nodup(struct pipe_loader_device **dev, int fd, bool zin
 
    if (zink)
       ddev->base.driver_name = strdup("zink");
+   else if (listed)
+      ddev->base.driver_name = loader_get_listed_driver_for_fd(fd);
    else
       ddev->base.driver_name = loader_get_driver_for_fd(fd);
    if (!ddev->base.driver_name)
@@ -198,8 +205,8 @@ pipe_loader_drm_probe_fd_nodup(struct pipe_loader_device **dev, int fd, bool zin
    return false;
 }
 
-bool
-pipe_loader_drm_probe_fd(struct pipe_loader_device **dev, int fd, bool zink)
+static bool
+probe_fd_dup(struct pipe_loader_device **dev, int fd, bool zink, bool listed)
 {
    bool ret;
    int new_fd;
@@ -207,11 +214,17 @@ pipe_loader_drm_probe_fd(struct pipe_loader_device **dev, int fd, bool zink)
    if (fd < 0 || (new_fd = os_dupfd_cloexec(fd)) < 0)
      return false;
 
-   ret = pipe_loader_drm_probe_fd_nodup(dev, new_fd, zink);
+   ret = pipe_loader_drm_probe_fd_nodup(dev, new_fd, zink, listed);
    if (!ret)
       close(new_fd);
 
    return ret;
+}
+
+bool
+pipe_loader_drm_probe_fd(struct pipe_loader_device **dev, int fd, bool zink)
+{
+   return probe_fd_dup(dev, fd, zink, false);
 }
 
 static int
@@ -233,7 +246,7 @@ pipe_loader_drm_fd_resolves_to_zink(int fd)
    struct pipe_loader_device *dev;
    bool is_zink;
 
-   if (!pipe_loader_drm_probe_fd(&dev, fd, false))
+   if (!probe_fd_dup(&dev, fd, false, true))
       return false;
 
    is_zink = strcmp(dev->driver_name, "zink") == 0;
@@ -265,7 +278,7 @@ pipe_loader_drm_probe_internal(struct pipe_loader_device **devs, int ndev, bool 
       }
 #endif
 
-      if (!pipe_loader_drm_probe_fd_nodup(&dev, fd, zink)) {
+      if (!pipe_loader_drm_probe_fd_nodup(&dev, fd, zink, true)) {
          close(fd);
          continue;
       }
