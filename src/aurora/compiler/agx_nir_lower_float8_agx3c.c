@@ -371,15 +371,19 @@ pack_bytes(nir_builder *b, nir_scalar lo, nir_scalar hi)
 
 /* Collect the bytes that shifts and ors put together to a value. */
 static bool
-match_bytes(nir_scalar s, unsigned shift, nir_scalar bytes[4])
+match_bytes(nir_scalar s, unsigned shift, nir_scalar bytes[4], unsigned depth)
 {
-   if (!nir_scalar_is_alu(s))
+   /* Four bytes need at most three ORs and three shifts along a path.
+    * Stop before walking an unrelated chain of arbitrary depth. */
+   if (depth > 6 || shift >= 32 || !nir_scalar_is_alu(s))
       return false;
 
    switch (nir_scalar_alu_op(s)) {
    case nir_op_ior:
-      return match_bytes(nir_scalar_chase_alu_src(s, 0), shift, bytes) &&
-             match_bytes(nir_scalar_chase_alu_src(s, 1), shift, bytes);
+      return match_bytes(nir_scalar_chase_alu_src(s, 0), shift, bytes,
+                         depth + 1) &&
+             match_bytes(nir_scalar_chase_alu_src(s, 1), shift, bytes,
+                         depth + 1);
 
    case nir_op_ishl: {
       const nir_scalar count = nir_scalar_chase_alu_src(s, 1);
@@ -387,14 +391,13 @@ match_bytes(nir_scalar s, unsigned shift, nir_scalar bytes[4])
              match_bytes(
                 nir_scalar_chase_alu_src(s, 0),
                 shift + (nir_scalar_as_uint(count) & (s.def->bit_size - 1)),
-                bytes);
+                bytes, depth + 1);
    }
 
    case nir_op_u2u16:
    case nir_op_u2u32: {
       const nir_scalar byte = nir_scalar_chase_alu_src(s, 0);
-      if (byte.def->bit_size != 8 || shift % 8 || shift >= 32 ||
-          bytes[shift / 8].def)
+      if (byte.def->bit_size != 8 || shift % 8 || bytes[shift / 8].def)
          return false;
       bytes[shift / 8] = byte;
       return true;
@@ -432,7 +435,7 @@ pair_neighbours(nir_builder *b, nir_alu_instr *alu)
    } else if (alu->op == nir_op_pack_32_4x8_split) {
       for (unsigned i = 0; i < 4; ++i)
          bytes[i] = nir_scalar_chase_alu_src(value, i);
-   } else if (alu->op != nir_op_ior || !match_bytes(value, 0, bytes)) {
+   } else if (alu->op != nir_op_ior || !match_bytes(value, 0, bytes, 0)) {
       return false;
    }
 
@@ -543,16 +546,35 @@ agx_nir_lower_float8_agx3c(nir_shader *shader)
 {
    bool progress = false;
 
-   /* Roundings first: a value that is read back then has its byte in a pair. */
-   nir_foreach_function_impl(impl, shader)
-      progress |= lower_packs(impl);
+   /* Avoid indexing instructions and matching byte assembly in shaders
+    * without FP8 conversions. Round first so values read back can use pairs.
+    */
+   bool unpack = false;
+   nir_foreach_function_impl(impl, shader) {
+      bool pack = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            const nir_op op = nir_instr_as_alu(instr)->op;
+            pack |= is_pack(op);
+            unpack |= is_unpack(op);
+         }
+      }
+      if (pack)
+         progress |= lower_packs(impl);
+      else
+         nir_no_progress(impl);
+   }
 
-   progress |= nir_shader_intrinsics_pass(shader, load_words,
-                                          nir_metadata_control_flow, NULL);
-   progress |= nir_shader_alu_pass(shader, lower_unpack_bf16,
-                                   nir_metadata_control_flow, NULL);
-   progress |= nir_shader_alu_pass(shader, lower_unpack,
-                                   nir_metadata_control_flow, NULL);
+   if (unpack) {
+      progress |= nir_shader_intrinsics_pass(shader, load_words,
+                                             nir_metadata_control_flow, NULL);
+      progress |= nir_shader_alu_pass(shader, lower_unpack_bf16,
+                                      nir_metadata_control_flow, NULL);
+      progress |= nir_shader_alu_pass(shader, lower_unpack,
+                                      nir_metadata_control_flow, NULL);
+   }
 
    if (progress)
       nir_opt_dce(shader);
