@@ -2085,6 +2085,43 @@ agx_stage_buffer_write(struct agx_context *ctx, struct agx_resource *rsrc,
    return agx_any_batch_uses_resource(ctx, rsrc);
 }
 
+/*
+ * Buffers live in write-combined memory by default, which the CPU reads at
+ * about 3 GB/s. For a large read, copy the range into cached memory on the GPU
+ * first. A small read is not worth a submission, and a huge one would need as
+ * much memory again.
+ */
+#define AGX_STAGED_READ_MIN_BYTES (512 * 1024)
+#define AGX_STAGED_READ_MAX_BYTES (256 * 1024 * 1024)
+
+static bool
+agx_stage_read(const struct agx_resource *rsrc, unsigned usage, uint64_t size)
+{
+   if (size < AGX_STAGED_READ_MIN_BYTES || size > AGX_STAGED_READ_MAX_BYTES ||
+       (usage & (PIPE_MAP_READ | PIPE_MAP_WRITE)) != PIPE_MAP_READ ||
+       (usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DONTBLOCK |
+                 PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT | PIPE_MAP_DIRECTLY |
+                 TC_TRANSFER_MAP_THREADED_UNSYNC | PIPE_MAP_THREAD_SAFE)))
+      return false;
+
+   /* Cached memory reads fast as it is. Other processes can write shared
+    * memory, so leave that to the direct map. */
+   return !(rsrc->bo->flags &
+            (AGX_BO_WRITEBACK | AGX_BO_SHARED | AGX_BO_SHAREABLE));
+}
+
+static bool
+agx_stage_buffer_read(struct agx_resource *rsrc, unsigned usage,
+                      const struct pipe_box *box)
+{
+   /* The direct map does not wait for a range that nothing wrote */
+   return rsrc->base.b.target == PIPE_BUFFER &&
+          agx_stage_read(rsrc, usage, box->width) &&
+          ((usage & TC_TRANSFER_MAP_NO_INFER_UNSYNCHRONIZED) ||
+           agx_valid_buffer_range_intersects(rsrc, box->x,
+                                             box->x + box->width));
+}
+
 static struct agx_transfer *
 agx_alloc_transfer(struct agx_context *ctx, unsigned usage)
 {
@@ -2231,6 +2268,41 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
 
          return (uint8_t *)map + misalign;
       }
+   }
+
+   if (agx_stage_buffer_read(rsrc, usage, box)) {
+      /* Match the source's alignment within 16 bytes, as above */
+      const unsigned misalign = box->x & 0xf;
+      struct pipe_resource *staging =
+         pipe_buffer_create(pctx->screen, 0, PIPE_USAGE_STAGING,
+                            box->width + misalign);
+      struct agx_transfer *transfer = NULL;
+
+      void *map = staging ? agx_bo_map(agx_resource(staging)->bo) : NULL;
+      if (map) {
+         agx_copy_buffer_range(pctx, staging, misalign, resource, box->x,
+                               box->width);
+
+         /* Without memory for a batch there is no copy: map directly then */
+         if (agx_writer_get(ctx, agx_resource(staging)->bo->handle))
+            transfer = agx_alloc_transfer(ctx, usage);
+      }
+
+      if (transfer) {
+         agx_sync_writer(ctx, agx_resource(staging), "Staged buffer read");
+
+         transfer->base.b.level = level;
+         transfer->base.b.usage = usage;
+         transfer->base.b.box = *box;
+         pipe_resource_reference(&transfer->base.b.resource, resource);
+         u_box_1d(misalign, box->width, &transfer->staging.box);
+         transfer->staging.rsrc = staging;
+         *out_transfer = &transfer->base.b;
+
+         return (uint8_t *)map + misalign;
+      }
+
+      pipe_resource_reference(&staging, NULL);
    }
 
    /* Can't map tiled/compressed directly */
@@ -2498,14 +2570,16 @@ agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
       agx_finish_late_resolve(agx_context(pctx));
 
    if (trans->staging.rsrc && prsrc->target == PIPE_BUFFER) {
-      /* A staged buffer write, see agx_stage_buffer_write */
-      if (trans->staging.box.x >= 0 && transfer->box.width > 0) {
-         agx_sync_bo_clamped(agx_resource(trans->staging.rsrc)->bo,
-                             (size_t)trans->staging.box.x,
-                             (size_t)transfer->box.width);
+      /* Only staged writes need copying back. */
+      if (usage & PIPE_MAP_WRITE) {
+         if (trans->staging.box.x >= 0 && transfer->box.width > 0) {
+            agx_sync_bo_clamped(agx_resource(trans->staging.rsrc)->bo,
+                                (size_t)trans->staging.box.x,
+                                (size_t)transfer->box.width);
+         }
+         agx_copy_buffer_range(pctx, prsrc, transfer->box.x, trans->staging.rsrc,
+                               trans->staging.box.x, transfer->box.width);
       }
-      agx_copy_buffer_range(pctx, prsrc, transfer->box.x, trans->staging.rsrc,
-                            trans->staging.box.x, transfer->box.width);
    } else if (trans->staging.rsrc && (usage & PIPE_MAP_WRITE)) {
       assert(prsrc->target != PIPE_BUFFER);
       struct agx_bo *staging_bo = agx_resource(trans->staging.rsrc)->bo;

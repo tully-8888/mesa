@@ -1501,13 +1501,21 @@ impl Buffer {
         ptr: MutMemoryPtr,
         size: usize,
     ) -> CLResult<()> {
+        // Drivers may copy the mapped range into cached memory first. Going piece by piece keeps
+        // that copy small and reuses it.
+        const PIECE: usize = 32 << 20;
+
         let ptr = ptr.as_ptr();
-        let tx = self.tx(ctx, offset, size, RWFlags::RD)?;
 
         perf_warning!("clEnqueueReadBuffer and clEnqueueMapBuffer stall the GPU");
 
-        unsafe {
-            ptr::copy(tx.ptr(), ptr, size);
+        for start in (0..size).step_by(PIECE) {
+            let len = PIECE.min(size - start);
+            let tx = self.tx(ctx, offset + start, len, RWFlags::RD)?;
+
+            unsafe {
+                ptr::copy(tx.ptr(), ptr.byte_add(start), len);
+            }
         }
 
         Ok(())
