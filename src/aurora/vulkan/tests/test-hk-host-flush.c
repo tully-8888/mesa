@@ -846,7 +846,7 @@ test_flush_lists(void)
    util_dynarray_append(&p, set);
    util_dynarray_append_array(&p, struct drm_asahi_attachment, spans, 2);
    append_compute(&p);
-   hk_queue_append_flush_lists(AGX_CHIP_G17P, 0, &p);
+   hk_queue_append_flush_lists(AGX_CHIP_G17P, 0, true, &p);
    append_compute(&p);
    unsigned sets[2] = {~0u, ~0u};
    T("G17P: the flush declares an empty attachment set",
@@ -855,25 +855,34 @@ test_flush_lists(void)
 
    util_dynarray_clear(&p);
    hk_queue_append_flush_lists(AGX_CHIP_G17G,
-                               DRM_ASAHI_FEATURE_COMPUTE_RESOURCES, &p);
+                               DRM_ASAHI_FEATURE_COMPUTE_RESOURCES, false, &p);
    const struct drm_asahi_cmd_header *h = p.data;
    T("M5: an empty resource list, no attachment set",
      p.size == sizeof(*h) && h->cmd_type == DRM_ASAHI_SET_COMPUTE_RESOURCES &&
         h->size == 0);
 
    util_dynarray_clear(&p);
-   hk_queue_append_flush_lists(AGX_CHIP_G17G, 0, &p);
+   hk_queue_append_flush_lists(AGX_CHIP_G17G, 0, false, &p);
    T("M5 without resource lists: nothing", p.size == 0);
 
    util_dynarray_clear(&p);
-   hk_queue_append_flush_lists(AGX_CHIP_G18G, 0, &p);
+   hk_queue_append_flush_lists(AGX_CHIP_G17G,
+                               DRM_ASAHI_FEATURE_COMPUTE_RESOURCES, true, &p);
+   h = p.data;
+   T("M5 with both: an empty resource list, then an empty attachment set",
+     p.size == 2 * sizeof(*h) &&
+        h[0].cmd_type == DRM_ASAHI_SET_COMPUTE_RESOURCES && h[0].size == 0 &&
+        h[1].cmd_type == DRM_ASAHI_SET_COMPUTE_ATTACHMENTS && h[1].size == 0);
+
+   util_dynarray_clear(&p);
+   hk_queue_append_flush_lists(AGX_CHIP_G18G, 0, true, &p);
    h = p.data;
    T("G18G: an empty attachment set",
      p.size == sizeof(*h) &&
         h->cmd_type == DRM_ASAHI_SET_COMPUTE_ATTACHMENTS && h->size == 0);
 
    util_dynarray_clear(&p);
-   hk_queue_append_flush_lists(AGX_CHIP_G13G, ~UINT64_C(0), &p);
+   hk_queue_append_flush_lists(AGX_CHIP_G13G, ~UINT64_C(0), false, &p);
    T("AGX2: nothing", p.size == 0);
 
    util_dynarray_fini(&p);

@@ -3203,7 +3203,7 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
    const struct hk_device *dev =
       cmd->vk.base.device ? hk_cmd_buffer_device(cmd) : NULL;
    const bool native_attachments =
-      dev && agx_chip_uses_attachment_hints(dev->dev.chip);
+      dev && agx_uses_compute_attachments(&dev->dev);
    const bool fragment_attachments =
       dev && agx_uses_fragment_attachments(&dev->dev);
    const bool has_compute_res =

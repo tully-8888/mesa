@@ -86,6 +86,16 @@ agx_uses_fragment_attachments(const struct agx_device *dev)
            (dev->aurora_v2->info.feat_compat & DRM_AURORA_FEAT_RENDER_ATTACHMENTS));
 }
 
+/* Compute write ranges are cache hints. Keep the native path and also
+ * accept kernels that explicitly advertise the attachment list. */
+static inline bool
+agx_uses_compute_attachments(const struct agx_device *dev)
+{
+   return agx_chip_uses_attachment_hints(dev->chip) ||
+          (dev->aurora_v2 &&
+           (dev->aurora_v2->info.feat_compat & DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS));
+}
+
 /* Whether a render can skip a later one it does not depend on: where the kernel
  * takes exact prefixes (two render pairs, and Classic, whose tiling can then
  * overlap the fragment work it skips) and reports attachment lists. */

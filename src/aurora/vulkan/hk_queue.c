@@ -1549,10 +1549,8 @@ asahi_append_compute_attachments(struct hk_device *dev,
                                  struct util_dynarray *payload,
                                  const struct hk_cs *cs)
 {
-   /* Attachment spans are hints for the native AGX3 firmware interface.
-    * AGX2 has never sent them, so G13 and G14 keep that submission. G18G
-    * (M6) sends them as well. */
-   if (!agx_chip_uses_attachment_hints(dev->dev.chip))
+   /* Only emit attachment packets when the submission interface accepts them. */
+   if (!agx_uses_compute_attachments(&dev->dev))
       return;
 
    /* The kernel takes only mapped spans, and an unbound page of a sparse
@@ -7748,7 +7746,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    size_t est_payload_bytes = 1024;
    const bool check_render_rq =
       hk_queue_legacy_render_rq(dev);
-   const bool native_attachments = agx_chip_uses_attachment_hints(dev->dev.chip);
+   const bool native_attachments = agx_uses_compute_attachments(&dev->dev);
    const bool fragment_attachments = agx_uses_fragment_attachments(&dev->dev);
    const bool has_compute_res = hk_queue_compute_resources(dev);
    const bool has_g18_compute_res = agx_g18_compute_resources(&dev->dev);
@@ -9125,6 +9123,7 @@ check_ts_aliases:
    if (flush_sstt) {
       assert(queue->g17p_sstt_flush_bo);
       hk_queue_append_flush_lists(dev->dev.chip, dev->dev.params.features,
+                                  agx_uses_compute_attachments(&dev->dev),
                                   payload);
       struct drm_asahi_cmd_header header = agx_cmd_header(true, 0, 0);
       const struct drm_asahi_cmd_compute_with_prior cmd = {
@@ -9382,6 +9381,7 @@ check_ts_aliases:
       assert(queue->ts_carrier_bo);
       assert(!flush_sstt);
       hk_queue_append_flush_lists(dev->dev.chip, dev->dev.params.features,
+                                  agx_uses_compute_attachments(&dev->dev),
                                   payload);
       struct drm_asahi_cmd_header header = agx_cmd_header(
          true,
@@ -10253,6 +10253,7 @@ check_ts_aliases:
    if (host_flush) {
       assert(queue->host_flush_bo);
       hk_queue_append_flush_lists(dev->dev.chip, dev->dev.params.features,
+                                  agx_uses_compute_attachments(&dev->dev),
                                   payload);
       struct drm_asahi_cmd_header header =
          agx_cmd_header(true, flush_barrier[HK_SYNC_VDM],
