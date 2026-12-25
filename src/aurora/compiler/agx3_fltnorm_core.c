@@ -566,9 +566,11 @@ agx3_unpackfp8_encode(enum agx_isa_encoding enc,
    memset(out, 0, AGX3_FLTNORM_MAX_LENGTH);
    *len = 0;
 
-   if (enc != AGX_ISA_ENCODING_AGX3C || d->dest >= 256 || d->src >= 256 ||
-       (!d->dest_bf16 && (d->dest & 1)) || !fp8_format_ok(d->format) ||
-       (d->wait_mask & ~wait_limit(enc)))
+   /* Both result lanes must fit in the register file. */
+   const unsigned halves = d->dest_bf16 ? 2 : 4;
+   if (enc != AGX_ISA_ENCODING_AGX3C || d->dest + halves > 256 ||
+       d->src >= 256 || (!d->dest_bf16 && (d->dest & 1)) ||
+       !fp8_format_ok(d->format) || (d->wait_mask & ~wait_limit(enc)))
       return false;
 
    const struct agx3_field_kv base[] = {

@@ -13289,6 +13289,17 @@ TEST_F(AGX3PackBinary, G17CFloat8Conversions)
    EXPECT_FALSE(
       agx3_unpackfp8_encode(AGX_ISA_ENCODING_AGX3C, &unpack_desc, bytes, &len));
 
+   /* The second lane must fit too, even with an aligned first lane. */
+   for (bool bf16 : {false, true}) {
+      unpack_desc.dest_bf16 = bf16;
+      unpack_desc.dest = bf16 ? 254 : 252;
+      EXPECT_TRUE(
+         agx3_unpackfp8_encode(AGX_ISA_ENCODING_AGX3C, &unpack_desc, bytes, &len));
+      unpack_desc.dest += bf16 ? 1 : 2;
+      EXPECT_FALSE(
+         agx3_unpackfp8_encode(AGX_ISA_ENCODING_AGX3C, &unpack_desc, bytes, &len));
+   }
+
    /* What the instructions cannot do refuses the shader. */
    agx_index f32x2 = r16, f32x4 = r16;
    f32x2.channels_m1 = 1;
