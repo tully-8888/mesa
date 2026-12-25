@@ -1571,6 +1571,136 @@ agx_copy_buffer_range(struct pipe_context *pctx, struct pipe_resource *dst,
    }
 }
 
+/* Does the box cover all of a level's texels, in any layers, and is the memory
+ * of that level nothing but its tiles? Then the layers can be copied and filled
+ * as plain memory, whatever the format. */
+static bool
+agx_is_whole_tiled_level(const struct agx_resource *rsrc, unsigned level,
+                         const struct pipe_box *box)
+{
+   const struct ail_layout *layout = &rsrc->layout;
+
+   if (rsrc->base.b.target == PIPE_BUFFER || rsrc->separate_stencil ||
+       rsrc->interchange.enabled ||
+       (rsrc->base.b.flags & PIPE_RESOURCE_FLAG_SPARSE) ||
+       layout->tiling != AIL_TILING_GPU || level >= layout->levels ||
+       util_format_is_depth_or_stencil(layout->format) ||
+       ail_is_level_logically_compressed(layout, level))
+      return false;
+
+   const unsigned layers = layout->mipmapped_z
+                              ? u_minify(layout->depth_px, level)
+                              : layout->depth_px;
+
+   return box->x == 0 && box->y == 0 && box->z >= 0 && box->depth > 0 &&
+          box->width == (int)u_minify(layout->width_px, level) &&
+          box->height == (int)u_minify(layout->height_px, level) &&
+          (unsigned)box->z + (unsigned)box->depth <= layers &&
+          util_is_aligned(ail_get_level_size_B(layout, level), 16) &&
+          util_is_aligned(layout->layer_stride_B, 16) &&
+          util_is_aligned(ail_get_level_offset_B(layout, level), 16) &&
+          agx_blit_raw_bo_va_span_valid(
+             rsrc, ail_get_layer_level_B(layout, (unsigned)box->z + box->depth - 1,
+                                         level),
+             ail_get_level_size_B(layout, level), NULL);
+}
+
+static uint64_t
+agx_tiled_level_va(const struct agx_resource *rsrc, unsigned z, unsigned level)
+{
+   return rsrc->bo->va->addr + ail_get_layer_level_B(&rsrc->layout, z, level);
+}
+
+/* Copy whole levels between images with the same tiles as plain memory */
+static bool
+agx_copy_tiled_levels(struct agx_context *ctx, struct agx_resource *dst,
+                      unsigned dst_level, unsigned dstx, unsigned dsty,
+                      unsigned dstz, struct agx_resource *src,
+                      unsigned src_level, const struct pipe_box *src_box)
+{
+   struct pipe_box dst_box;
+   u_box_3d((int)dstx, (int)dsty, (int)dstz, src_box->width, src_box->height,
+            src_box->depth, &dst_box);
+
+   if (dst->bo == src->bo || !agx_is_whole_tiled_level(src, src_level, src_box) ||
+       !agx_is_whole_tiled_level(dst, dst_level, &dst_box))
+      return false;
+
+   const struct ail_layout *d = &dst->layout, *s = &src->layout;
+   const uint64_t size = ail_get_level_size_B(s, src_level);
+   const struct ail_tile d_tile = d->tilesize_el[dst_level];
+   const struct ail_tile s_tile = s->tilesize_el[src_level];
+
+   if (util_format_get_blocksize(d->format) !=
+          util_format_get_blocksize(s->format) ||
+       d->sample_count_sa != s->sample_count_sa ||
+       d->stride_el[dst_level] != s->stride_el[src_level] ||
+       d_tile.width_el != s_tile.width_el ||
+       d_tile.height_el != s_tile.height_el ||
+       size != ail_get_level_size_B(d, dst_level) || size / 16 > UINT32_MAX)
+      return false;
+
+   const unsigned count = (unsigned)(size / 16);
+   for (unsigned z = 0; z < (unsigned)src_box->depth; ++z) {
+      struct agx_batch *batch = agx_get_compute_batch(ctx);
+      if (unlikely(!batch))
+         return false;
+      agx_batch_init_state(batch);
+      agx_batch_reads(batch, src);
+      agx_batch_writes(batch, dst, dst_level);
+      libagx_copy_uint4(batch, agx_1d(agx_copy_uint4_threads_x(count)),
+                        AGX_BARRIER_ALL,
+                        agx_tiled_level_va(dst, dstz + z, dst_level),
+                        agx_tiled_level_va(src, src_box->z + z, src_level),
+                        count);
+   }
+
+   return true;
+}
+
+/* Fill whole levels of colour images as plain memory: every texel, and so every
+ * 16 bytes, is the same. Anything else is cleared the common way. */
+void
+agx_clear_texture(struct pipe_context *pctx, struct pipe_resource *tex,
+                  unsigned level, const struct pipe_box *box, const void *data)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_resource *rsrc = agx_resource(tex);
+   const struct ail_layout *layout = &rsrc->layout;
+   const unsigned texel_B = util_format_get_blocksize(tex->format);
+
+   agx_finish_late_resolve(ctx);
+
+   if (util_is_power_of_two_nonzero(texel_B) && texel_B <= 16 &&
+       layout->format == tex->format &&
+       agx_is_whole_tiled_level(rsrc, level, box) &&
+       /* The kernel indexes uint4s across all layers with a 32-bit offset. */
+       layout->layer_stride_B / 16 <= UINT32_MAX &&
+       (uint64_t)(box->depth - 1) * (layout->layer_stride_B / 16) +
+             ail_get_level_size_B(layout, level) / 16 <= UINT32_MAX) {
+      struct agx_batch *batch = agx_get_compute_batch(ctx);
+
+      if (likely(batch)) {
+         const unsigned count =
+            (unsigned)(ail_get_level_size_B(layout, level) / 16);
+         uint32_t v[4];
+         for (unsigned i = 0; i < sizeof(v); i += texel_B)
+            memcpy((uint8_t *)v + i, data, texel_B);
+
+         agx_batch_init_state(batch);
+         agx_batch_writes(batch, rsrc, level);
+         libagx_fill_uint4(
+            batch, agx_2d(agx_fill_uint4_threads_x(count), box->depth),
+            AGX_BARRIER_ALL, agx_tiled_level_va(rsrc, box->z, level),
+            (uint32_t)(layout->layer_stride_B / 16), count, v[0], v[1], v[2],
+            v[3]);
+         return;
+      }
+   }
+
+   u_default_clear_texture(pctx, tex, level, box, data);
+}
+
 void
 agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
                          unsigned dst_level, unsigned dstx, unsigned dsty,
@@ -1589,6 +1719,12 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
 
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
        !m5_gpu_buf_copy && util_res_sample_count(src) <= 1) {
+      if (src->target != PIPE_BUFFER && dst->target != PIPE_BUFFER &&
+          agx_copy_tiled_levels(agx_context(pctx), agx_resource(dst), dst_level,
+                                dstx, dsty, dstz, agx_resource(src), src_level,
+                                src_box))
+         return;
+
       /* M5 copies single-sample images through transfer maps, which
        * synchronize with the GPU. Buffer copies run on the GPU via
        * libagx_copy_{uint4,uchar} when precompiled kernels are available.
@@ -3304,14 +3440,17 @@ agx_g17p_block_buf2img_compute_shader(struct pipe_context *pctx,
 
 /* HAL200/AGX3 uncompressed GPU-tiled buffer-to-image upload in Morton order,
  * matching Borealis's hk_g17p_build_tiled_upload(). Writes 64 consecutive
- * Morton elements per run (coalesced 128B+ stores) directly into tiled memory. */
+ * Morton elements per run (coalesced 128B+ stores) directly into tiled memory.
+ * With to_buffer the same walk goes the other way: it reads the tiled memory
+ * ("dst" in the parameters) and writes the buffer ("src"). */
 static void *
 agx_g17p_tiled_buf2img_compute_shader(struct pipe_context *pctx,
-                                      unsigned block_B, unsigned per_thread)
+                                      unsigned block_B, unsigned per_thread,
+                                      bool to_buffer)
 {
    nir_builder build = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, pctx->screen->nir_options[MESA_SHADER_COMPUTE],
-      "agx-g17p-tiled-b2i");
+      to_buffer ? "agx-g17p-tiled-i2b" : "agx-g17p-tiled-b2i");
    nir_builder *b = &build;
    b->shader->info.workgroup_size[0] = 64;
    b->shader->info.workgroup_size[1] = 1;
@@ -3367,13 +3506,14 @@ agx_g17p_tiled_buf2img_compute_shader(struct pipe_context *pctx,
       {
          nir_def *src_off =
             nir_iadd(b, nir_imul(b, ry, pitch), nir_imul_imm(b, rx, block_B));
-         nir_def *data = nir_load_global(
-            b, comps, bits, nir_iadd(b, src, nir_u2u64(b, src_off)),
-            .align_mul = align_B,
-            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
          nir_def *dst_off =
             nir_imul_imm(b, nir_iadd(b, tile_el, m), block_B);
-         nir_store_global(b, data, nir_iadd(b, dst, nir_u2u64(b, dst_off)),
+         nir_def *linear = nir_iadd(b, src, nir_u2u64(b, src_off));
+         nir_def *tiled = nir_iadd(b, dst, nir_u2u64(b, dst_off));
+         nir_def *data = nir_load_global(
+            b, comps, bits, to_buffer ? tiled : linear, .align_mul = align_B,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         nir_store_global(b, data, to_buffer ? linear : tiled,
                           .align_mul = align_B);
       }
       nir_pop_if(b, NULL);
@@ -3651,13 +3791,29 @@ out:
    return true;
 }
 
-static bool
+static void
+agx_batch_note_tiled_copy(struct agx_batch *batch, struct agx_resource *image,
+                          unsigned level, struct agx_resource *buffer,
+                          unsigned offset, uint64_t size, bool to_buffer)
+{
+   if (to_buffer) {
+      agx_batch_reads(batch, image);
+      agx_batch_writes_range(batch, buffer, offset, (unsigned)size);
+   } else {
+      agx_batch_reads(batch, buffer);
+      agx_batch_writes(batch, image, level);
+   }
+}
+
+/* Copy between a buffer (src_rsrc) and an uncompressed GPU-tiled image
+ * (dst_rsrc). With to_buffer the image is the source instead. */
+bool
 agx_image_copy_buffer_tiled(struct pipe_context *pctx,
                             struct agx_resource *dst_rsrc,
                             struct agx_resource *src_rsrc,
                             unsigned buffer_offset, unsigned row_stride,
                             unsigned layer_stride, unsigned level,
-                            const struct pipe_box *box)
+                            const struct pipe_box *box, bool to_buffer)
 {
    struct agx_context *ctx = agx_context(pctx);
    struct agx_device *dev = agx_device(pctx->screen);
@@ -3666,6 +3822,10 @@ agx_image_copy_buffer_tiled(struct pipe_context *pctx,
 
    if (!agx_chip_agx3bc_path(dev->chip) || dst->nr_samples > 1 ||
        dst_rsrc->separate_stencil)
+      return false;
+
+   /* The planes of a decoded video frame are unpacked on the way out */
+   if (to_buffer && dst_rsrc->interchange.enabled)
       return false;
 
    uint32_t groups[3] = {0};
@@ -3679,10 +3839,12 @@ agx_image_copy_buffer_tiled(struct pipe_context *pctx,
    const unsigned block_slot = util_logbase2(block_B);
    const unsigned pt_slot = util_logbase2(per_thread);
    void **cs_slot =
-      &ctx->compute_blitter.g17p_tiled_buf2img_cs[block_slot][pt_slot];
+      to_buffer
+         ? &ctx->compute_blitter.g17p_tiled_img2buf_cs[block_slot][pt_slot]
+         : &ctx->compute_blitter.g17p_tiled_buf2img_cs[block_slot][pt_slot];
    if (!*cs_slot) {
-      *cs_slot =
-         agx_g17p_tiled_buf2img_compute_shader(pctx, block_B, per_thread);
+      *cs_slot = agx_g17p_tiled_buf2img_compute_shader(pctx, block_B,
+                                                       per_thread, to_buffer);
       if (!*cs_slot)
          return false;
    }
@@ -3746,24 +3908,18 @@ agx_image_copy_buffer_tiled(struct pipe_context *pctx,
       ctx->pipeline_statistics[PIPE_STAT_QUERY_CS_INVOCATIONS];
    ctx->pipeline_statistics[PIPE_STAT_QUERY_CS_INVOCATIONS] = NULL;
 
-   struct agx_batch *batch = agx_get_compute_batch(ctx);
-   if (unlikely(!batch))
-      goto out;
-   agx_batch_init_state(batch);
-   agx_batch_reads(batch, src_rsrc);
-   agx_batch_writes(batch, dst_rsrc, level);
-
+   bool copied = false;
    pctx->bind_compute_state(pctx, *cs_slot);
 
    for (unsigned z = 0; z < (unsigned)box->depth; ++z) {
-      if (unlikely(ctx->batch != batch)) {
-         batch = agx_get_compute_batch(ctx);
-         if (unlikely(!batch))
-            goto out;
-         agx_batch_init_state(batch);
-         agx_batch_reads(batch, src_rsrc);
-         agx_batch_writes(batch, dst_rsrc, level);
-      }
+      /* A full stream can roll over between layers. Track the resources
+       * on the batch that will actually dispatch this layer. */
+      struct agx_batch *batch = agx_get_compute_batch(ctx);
+      if (unlikely(!batch))
+         goto out;
+      agx_batch_init_state(batch);
+      agx_batch_note_tiled_copy(batch, dst_rsrc, level, src_rsrc,
+                                buffer_offset, total_src_span, to_buffer);
 
       const uint64_t slice_src = base_src + (uint64_t)z * layer_stride;
       const uint64_t slice_dst =
@@ -3792,10 +3948,11 @@ agx_image_copy_buffer_tiled(struct pipe_context *pctx,
       pctx->launch_grid(pctx, &grid);
    }
 
+   copied = true;
 out:
    ctx->pipeline_statistics[PIPE_STAT_QUERY_CS_INVOCATIONS] = cs_invocations;
    asahi_compute_restore(ctx);
-   return true;
+   return copied;
 }
 
 void
@@ -3868,7 +4025,8 @@ agx_image_copy_buffer(struct pipe_context *pctx, struct pipe_resource *dst,
          return;
 
       if (agx_image_copy_buffer_tiled(pctx, dst_rsrc, src_rsrc, buffer_offset,
-                                      row_stride, layer_stride, level, box))
+                                      row_stride, layer_stride, level, box,
+                                      false))
          return;
 
       struct pipe_transfer *xfer = NULL;
@@ -3882,6 +4040,11 @@ agx_image_copy_buffer(struct pipe_context *pctx, struct pipe_resource *dst,
       pipe_buffer_unmap(pctx, xfer);
       return;
    }
+
+   if (agx_image_copy_buffer_tiled(pctx, agx_resource(src), agx_resource(dst),
+                                   buffer_offset, row_stride, layer_stride,
+                                   level, box, true))
+      return;
 
    struct pipe_transfer *src_xfer = NULL;
    struct pipe_transfer *dst_xfer = NULL;

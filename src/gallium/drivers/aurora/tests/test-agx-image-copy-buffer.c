@@ -310,6 +310,44 @@ check_shim_paths(void)
             (uint8_t *)agx_bo_map(ctx->batch->cdm.bo));
       CHECK(agx_resource_valid(agx_resource(tex3d), 0));
 
+      /* Back into a buffer, to another image and a fill: kernels as well, one
+       * per layer for the copies and one for the whole fill. */
+      struct pipe_resource *out = screen->resource_create(screen, &buf_templ);
+      struct pipe_resource *copy =
+         screen->resource_create(screen, &tex3d_templ);
+      CHECK(out != NULL && copy != NULL);
+      const uint32_t texel = 0xff00ff00;
+      const unsigned before = util_dynarray_num_elements(
+         &ctx->batch->cdm_dispatch, struct agx_cdm_dispatch);
+      pctx->image_copy_buffer(pctx, out, tex3d, 0, 64 * 4, 64 * 64 * 4, 0,
+                              &box3d);
+      pctx->resource_copy_region(pctx, copy, 0, 0, 0, 0, tex3d, 0, &box3d);
+      pctx->clear_texture(pctx, tex3d, 0, &box3d, &texel);
+      CHECK(ctx->batch != NULL && !ctx->batch->native_rejected);
+      CHECK(util_dynarray_num_elements(&ctx->batch->cdm_dispatch,
+                                       struct agx_cdm_dispatch) == before + 5);
+      CHECK(agx_writer_get(ctx, agx_resource(out)->bo->handle) == ctx->batch);
+      CHECK(agx_writer_get(ctx, agx_resource(copy)->bo->handle) == ctx->batch);
+      pipe_resource_reference(&out, NULL);
+      pipe_resource_reference(&copy, NULL);
+
+      /* A large read comes from a cached buffer that the GPU fills */
+      struct pipe_resource tex2d_templ = tex3d_templ;
+      tex2d_templ.target = PIPE_TEXTURE_2D;
+      tex2d_templ.width0 = tex2d_templ.height0 = 512;
+      tex2d_templ.depth0 = 1;
+      struct pipe_resource *tex2d = screen->resource_create(screen, &tex2d_templ);
+      CHECK(tex2d != NULL);
+      const struct pipe_box box2d = {.width = 512, .height = 512, .depth = 1};
+      pctx->clear_texture(pctx, tex2d, 0, &box2d, &texel);
+      struct pipe_transfer *xfer = NULL;
+      CHECK(pctx->texture_map(pctx, tex2d, 0, PIPE_MAP_READ, &box2d, &xfer) !=
+            NULL);
+      CHECK(xfer != NULL && xfer->stride == 512 * 4);
+      CHECK(agx_transfer(xfer)->staging.rsrc != NULL);
+      pctx->texture_unmap(pctx, xfer);
+      pipe_resource_reference(&tex2d, NULL);
+
       pctx->flush(pctx, NULL, 0);
 
       /* More copies than one command stream holds: the batch must be flushed

@@ -2219,6 +2219,64 @@ agx_maybe_decompress_small_upload(struct agx_context *ctx,
    }
 }
 
+/* Read a tiled image as agx_stage_buffer_read() does a buffer. The GPU writes it
+ * to the cached buffer row by row, so the CPU does not have to detile either. */
+static void *
+agx_map_image_read(struct agx_context *ctx, struct agx_resource *rsrc,
+                   unsigned level, unsigned usage, const struct pipe_box *box,
+                   struct pipe_transfer **out_transfer)
+{
+   struct pipe_context *pctx = &ctx->base;
+   const enum pipe_format format = rsrc->layout.format;
+
+   if (!agx_chip_agx3bc_path(agx_device(pctx->screen)->chip) ||
+       rsrc->base.b.nr_samples > 1 ||
+       util_format_is_depth_or_stencil(format) ||
+       level >= rsrc->layout.levels ||
+       !ail_is_level_twiddled_uncompressed(&rsrc->layout, level) ||
+       !agx_resource_valid(rsrc, level))
+      return NULL;
+
+   const unsigned stride = util_format_get_stride(format, box->width);
+   const uint64_t layer_stride =
+      util_format_get_2d_size(format, stride, box->height);
+
+   if (!agx_stage_read(rsrc, usage, layer_stride * box->depth))
+      return NULL;
+
+   struct pipe_resource *staging =
+      pipe_buffer_create(pctx->screen, 0, PIPE_USAGE_STAGING,
+                         (unsigned)(layer_stride * box->depth));
+   if (!staging)
+      return NULL;
+
+   struct agx_transfer *transfer = NULL;
+   void *map = agx_bo_map(agx_resource(staging)->bo);
+   if (map &&
+       agx_image_copy_buffer_tiled(pctx, rsrc, agx_resource(staging), 0, stride,
+                                   (unsigned)layer_stride, level, box, true))
+      transfer = agx_alloc_transfer(ctx, usage);
+
+   if (!transfer) {
+      pipe_resource_reference(&staging, NULL);
+      return NULL;
+   }
+
+   agx_sync_writer(ctx, agx_resource(staging), "Staged image read");
+
+   transfer->base.b.level = level;
+   transfer->base.b.usage = usage;
+   transfer->base.b.box = *box;
+   transfer->base.b.stride = stride;
+   transfer->base.b.layer_stride = layer_stride;
+   pipe_resource_reference(&transfer->base.b.resource, &rsrc->base.b);
+   transfer->staging.box = *box;
+   transfer->staging.rsrc = staging;
+   *out_transfer = &transfer->base.b;
+
+   return map;
+}
+
 static void *
 agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
                  unsigned level,
@@ -2303,6 +2361,13 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
       }
 
       pipe_resource_reference(&staging, NULL);
+   }
+
+   if (!off_driver_thread && resource->target != PIPE_BUFFER &&
+       (usage & PIPE_MAP_READ) && !(usage & PIPE_MAP_WRITE)) {
+      void *map = agx_map_image_read(ctx, rsrc, level, usage, box, out_transfer);
+      if (map)
+         return map;
    }
 
    /* Can't map tiled/compressed directly */
@@ -4389,6 +4454,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    pctx->buffer_subdata = u_default_buffer_subdata;
    pctx->clear_buffer = asahi_clear_buffer;
+   pctx->clear_texture = agx_clear_texture;
    pctx->texture_subdata = agx_texture_subdata;
    pctx->set_debug_callback = agx_set_debug_callback;
    pctx->get_sample_position = u_default_get_sample_position;

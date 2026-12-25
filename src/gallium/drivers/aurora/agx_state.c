@@ -8586,6 +8586,8 @@ agx_destroy_compute_blitter(struct pipe_context *ctx, struct asahi_blitter *bl)
       for (unsigned j = 0; j < ARRAY_SIZE(bl->g17p_tiled_buf2img_cs[i]); ++j) {
          if (bl->g17p_tiled_buf2img_cs[i][j])
             ctx->delete_compute_state(ctx, bl->g17p_tiled_buf2img_cs[i][j]);
+         if (bl->g17p_tiled_img2buf_cs[i][j])
+            ctx->delete_compute_state(ctx, bl->g17p_tiled_img2buf_cs[i][j]);
       }
    }
 
