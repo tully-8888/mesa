@@ -548,7 +548,8 @@ split_cmat_muladd(nir_builder *b,
 
             nir_cmat_muladd(b, &k_dst_deref->def, &a_deref->def, &b_deref->def, &c_deref->def,
                             .saturate = nir_intrinsic_saturate(intr),
-                            .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr));
+                            .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr),
+                            .fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr));
          }
       }
    }
