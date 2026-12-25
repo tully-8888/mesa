@@ -572,7 +572,8 @@ split_cmat_muladd(nir_builder *b,
 
             nir_cmat_muladd(b, &sum_deref->def, &a_deref->def, &b_deref->def, &acc_deref->def,
                             .saturate = saturate && !add_c_last,
-                            .cmat_signed_mask = signed_mask);
+                            .cmat_signed_mask = signed_mask,
+                            .fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr));
             acc_deref = sum_deref;
          }
 

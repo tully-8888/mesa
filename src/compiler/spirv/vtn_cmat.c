@@ -216,9 +216,13 @@ vtn_handle_cooperative_instruction(struct vtn_builder *b, SpvOp opcode,
       struct vtn_type *dst_type = vtn_get_type(b, w[1]);
       nir_deref_instr *dst = vtn_create_cmat_temporary(b, dst_type->type, "cmat_muladd");
 
+      vtn_handle_fp_fast_math(b, vtn_untyped_value(b, w[2]),
+                              vtn_untyped_value(b, w[5]));
       nir_cmat_muladd(&b->nb, &dst->def, &mat_a->def, &mat_b->def, &mat_c->def,
                       .saturate = saturate,
-                      .cmat_signed_mask = signed_mask);
+                      .cmat_signed_mask = signed_mask,
+                      .fp_math_ctrl = b->nb.fp_math_ctrl);
+      b->nb.fp_math_ctrl = nir_fp_fast_math;
 
       vtn_push_var_ssa(b, w[2], dst->var);
       break;
