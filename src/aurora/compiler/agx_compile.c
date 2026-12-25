@@ -36421,6 +36421,10 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          }
       }
 
+      if (stage == MESA_SHADER_COMPUTE)
+         NIR_PASS(post_opt_progress, nir, agx_nir_opt_matrix_addresses,
+                  key->dev.encoding, regs, cap_rt_compute);
+
       bool licm_progress = false;
       NIR_PASS(licm_progress, nir, agx_nir_opt_licm_for_encoding,
                key->dev.encoding, regs, cap_rt_compute);
