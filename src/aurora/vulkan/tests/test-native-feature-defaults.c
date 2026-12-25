@@ -922,19 +922,14 @@ main(void)
    assert(hk_chip_gfx_trimmed_root(AGX_CHIP_G13G));
    assert(hk_chip_gfx_trimmed_root(AGX_CHIP_G14X));
 
-   /* Cooperative matrix FP16 accumulation is advertised only where the
-    * compiler lowers it to a native FP16 accumulator (8x8 matmad, or 16x16
-    * tiled from 8x8 when hardware GEMM16 is absent). */
-   assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX2, false, 8));
-   assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3B, false, 8));
-   assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3B, false, 16));
-   assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3D, false, 8));
-   assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3D, false, 16));
-   assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3C, true, 8));
-   assert(!hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3C, true, 16));
-   assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3C, false, 8));
-   assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3C, false, 16));
-   assert(!hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_UNKNOWN, false, 8));
+   /* Cooperative matrix FP16 accumulation is advertised wherever the compiler
+    * lowers it to a native FP16 accumulator or, for the 16x16 GEMM, to sums
+    * in FP32 that it rounds once. */
+   assert(hk_cmat_has_f16_accum(AGX_ISA_ENCODING_AGX2));
+   assert(hk_cmat_has_f16_accum(AGX_ISA_ENCODING_AGX3B));
+   assert(hk_cmat_has_f16_accum(AGX_ISA_ENCODING_AGX3C));
+   assert(hk_cmat_has_f16_accum(AGX_ISA_ENCODING_AGX3D));
+   assert(!hk_cmat_has_f16_accum(AGX_ISA_ENCODING_UNKNOWN));
 
    /* G16G (M4) shares AGX3B ISA + HAL200 CS with G17P, while VDM indirect
     * index bounds cover all AGX3 path chips (including G17D per

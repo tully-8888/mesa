@@ -3389,12 +3389,9 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
             if (types[i] == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
                 !pdev->vk.supported_features.shaderBFloat16CooperativeMatrix)
                continue;
-            /* Only advertise FP16 accumulation for matrix sizes with a native
-             * FP16 accumulator path (8x8 matmad, or 16x16 tiled from 8x8
-             * matmad when GEMM16 is not used). */
-            const bool f16_accum =
-               hk_cmat_has_native_f16_accum(mm_enc, gemm16, size);
-            unsigned modes = (types[i] == VK_COMPONENT_TYPE_BFLOAT16_KHR || f16_accum) ? 2 : 1;
+            /* FP32 accumulation first: it is what the 16x16 GEMM does. */
+            unsigned modes = (types[i] == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
+                              hk_cmat_has_f16_accum(mm_enc)) ? 2 : 1;
             for (unsigned accum = 0; accum < modes; ++accum) {
                vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
                   *p = (VkCooperativeMatrixPropertiesKHR) {
