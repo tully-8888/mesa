@@ -257,6 +257,10 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_maintenance8 = true,
       .KHR_maintenance9 = true,
       .KHR_maintenance10 = true,
+      /* Single-layer aliases need matching array and non-array access.
+       * These chips use a native storage layer operand and canonicalize
+       * sampled 2D views to arrays. */
+      .KHR_maintenance11 = agx_chip_m5_layer_operand(dev->chip),
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_pipeline_binary = true,
@@ -745,6 +749,9 @@ hk_get_device_features(
 
       /* VK_KHR_maintenance10 */
       .maintenance10 = true,
+
+      /* VK_KHR_maintenance11 */
+      .maintenance11 = supported_extensions->KHR_maintenance11,
 
       /* VK_KHR_pipeline_binary */
       .pipelineBinaries = true,
@@ -3263,6 +3270,13 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
          p->queueFamilyProperties.timestampValidBits = 64;
          p->queueFamilyProperties.minImageTransferGranularity =
             (VkExtent3D){1, 1, 1};
+
+         VkQueueFamilyOptimalImageTransferGranularityPropertiesKHR *gran =
+            vk_find_struct(p->pNext,
+                           QUEUE_FAMILY_OPTIMAL_IMAGE_TRANSFER_GRANULARITY_PROPERTIES_KHR);
+         if (gran)
+            gran->optimalImageTransferGranularity =
+               p->queueFamilyProperties.minImageTransferGranularity;
 
          VkQueueFamilyGlobalPriorityPropertiesKHR *prio = vk_find_struct(
             p->pNext, QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR);
