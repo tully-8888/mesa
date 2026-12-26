@@ -1564,8 +1564,7 @@ product_loop_body(nir_loop *loop, nir_def **induction, unsigned *k)
    if ((!break_then && cmp->op != nir_op_ult) ||
        !exec_list_is_singular(&br->instr_list) ||
        !nir_block_ends_in_break(br) ||
-       (break_then && !exec_list_is_empty(&otherwise->instr_list)) ||
-       (!break_then && !exec_list_is_singular(&latch->instr_list)))
+       (break_then && !exec_list_is_empty(&otherwise->instr_list)))
       return NULL;
 
    nir_instr *first = nir_block_first_instr(head);
@@ -1595,17 +1594,26 @@ product_loop_body(nir_loop *loop, nir_def **induction, unsigned *k)
        nir_src_comp_as_uint(add->src[1].src, add->src[1].swizzle[0]) != 16)
       return NULL;
 
+   /* The step constant can live in the latch with the add. */
+   if (!break_then) {
+      nir_foreach_instr(instr, latch) {
+         if (instr != &add->instr && instr->type != nir_instr_type_load_const)
+            return NULL;
+      }
+   }
+
    *k = nir_src_comp_as_uint(cmp->src[1].src, cmp->src[1].swizzle[0]);
    *induction = &iv->def;
    return body;
 }
 
-/* Pair workgroups along the contiguous dimension of row-major B. A single
- * subgroup then computes two neighbouring output tiles in one traversal of
- * K. The common A loads fold together when the matrices are lowered.
+/* Schedule adjacent output tiles together to reuse A. For row-major B a
+ * single subgroup computes two tiles and their common A loads fold together.
+ * With half-precision column-major B, keep one tile per subgroup and allow
+ * the driver to launch consecutive subgroups in one hardware workgroup.
  */
 static bool
-pair_row_tiles(nir_shader *nir)
+schedule_product_tiles(nir_shader *nir)
 {
    if (nir->info.workgroup_size_variable || nir->info.workgroup_size[0] != 32 ||
        nir->info.workgroup_size[1] != 1 || nir->info.workgroup_size[2] != 1 ||
@@ -1632,6 +1640,8 @@ pair_row_tiles(nir_shader *nir)
    nir_def *id = NULL;
    unsigned products = 0, stores = 0, loads_a = 0, loads_b = 0;
    const unsigned side = 64;
+   bool fp16 = false;
+   unsigned columns = 0;
    unsigned axis = 2; /* Not determined until the first load. */
    unsigned budget = 256;
    nir_block *blocks[] = {start, body, end};
@@ -1674,9 +1684,11 @@ pair_row_tiles(nir_shader *nir)
             break;
          case nir_intrinsic_cmat_load: {
             struct glsl_cmat_description d = matrix_desc(intr->src[0]);
+            const bool column = nir_intrinsic_matrix_layout(intr) ==
+                                GLSL_MATRIX_LAYOUT_COLUMN_MAJOR;
             if (blocks[i] != body ||
-                nir_intrinsic_matrix_layout(intr) !=
-                   GLSL_MATRIX_LAYOUT_ROW_MAJOR ||
+                (column && (d.use != GLSL_CMAT_USE_B ||
+                            d.element_type != GLSL_TYPE_FLOAT16)) ||
                 nir_intrinsic_access(intr) != ACCESS_NON_WRITEABLE ||
                 !nir_deref_mode_is(nir_src_as_deref(intr->src[1]),
                                    nir_var_mem_ssbo) ||
@@ -1705,16 +1717,17 @@ pair_row_tiles(nir_shader *nir)
                d.use == GLSL_CMAT_USE_B ? stride[1] != 0 : stride[1] == 0;
             if ((axis != 2 && n != axis) ||
                 (d.use == GLSL_CMAT_USE_B
-                    ? stride[n] != 32 || stride[1 - n] != 0
+                    ? stride[n] != (column ? 32 * k : 32) || stride[1 - n] != 0
                     : stride[n] != 0 || !stride[1 - n]))
                return false;
-            /* Half-width inputs double the working set. Pair only long
-             * four-step loops with a B pitch aligned to a full band of
-             * transposed pairs. Partial bands lose B reuse at this width.
+            /* Require a complete band of B columns. On longer streams
+             * the unpaired half loop loses its unroll window.
              */
             if (d.element_type == GLSL_TYPE_FLOAT16 && d.use == GLSL_CMAT_USE_B) {
-               if (n != 1 || k < 4096 || k % 64 ||
-                   !nir_src_is_const(intr->src[2]) ||
+               fp16 = true;
+               columns += column;
+               if (n != 1 || k % 64 || !nir_src_is_const(intr->src[2]) ||
+                   (column ? k > 256 * 16 : k < 4096) ||
                    nir_src_as_uint(intr->src[2]) % (side * 2 * 32))
                   return false;
             }
@@ -1747,6 +1760,35 @@ pair_row_tiles(nir_shader *nir)
    if (!id || loads_a != 2 || loads_b != 2 || products != 4 || stores != 4)
       return false;
 
+   if (columns) {
+      if (columns != 2)
+         return false;
+
+      /* One 32-lane subgroup per logical workgroup. Derive its raw X
+       * coordinate from the thread position for either launch size. Very
+       * wide indirect grids can wrap the 32-bit thread position and always
+       * use the original workgroup size. Keep the dispatch base separate.
+       */
+      nir_builder b = nir_builder_create(impl);
+      b.cursor = nir_before_instr(nir_def_instr(id));
+      nir_def *wg = nir_load_workgroup_id(&b);
+      nir_def *grid = nir_load_num_workgroups(&b);
+      nir_def *nx = nir_channel(&b, grid, 0);
+      nir_def *ny = nir_channel(&b, grid, 1);
+      nir_def *global = nir_load_global_invocation_id(&b, 32);
+      nir_def *x = nir_ushr_imm(&b, nir_channel(&b, global, 0), 5);
+      x = nir_bcsel(&b, nir_ugt_imm(&b, nx, UINT32_MAX / 32),
+                    nir_channel(&b, wg, 0), x);
+      nir_def *y = nir_channel(&b, wg, 1);
+      nir_def *square = nir_ieq(&b, nx, ny);
+      nir_def *group = nir_vec3(&b, nir_bcsel(&b, square, y, x),
+                                nir_bcsel(&b, square, x, y),
+                                nir_channel(&b, wg, 2));
+      nir_def_replace(id, group);
+      nir->info.cs.coalesce_cmat_agx = true;
+      return nir_progress(true, impl, nir_metadata_control_flow);
+   }
+
    struct hash_table *map = _mesa_pointer_hash_table_create(NULL);
    nir_foreach_function_temp_variable_safe(var, impl) {
       nir_variable *copy = nir_variable_clone(var, nir);
@@ -1766,10 +1808,18 @@ pair_row_tiles(nir_shader *nir)
    nir_def *ny = nir_channel(&b, grid, axis);
    nir_def *lo = nir_imul_imm(&b, y, 2);
 
-   /* Transpose complete square regions of the paired grid so adjacent
-    * subgroups visit consecutive B columns. Leave partial regions alone.
+   /* For FP16, transpose the square grid before pairing. This keeps
+    * adjacent subgroups on the same A rows for the entire sweep. A
+    * rectangular grid retains its order. Byte products transpose complete
+    * square regions of the paired grid instead.
     */
-   if (axis == 1) {
+   if (fp16) {
+      nir_def *x = nir_channel(&b, wg, 0);
+      nir_def *nx = nir_channel(&b, grid, 0);
+      nir_def *square = nir_ieq(&b, nx, ny);
+      wg = nir_vector_insert_imm(&b, wg, nir_bcsel(&b, square, y, x), 0);
+      lo = nir_imul_imm(&b, nir_bcsel(&b, square, x, y), 2);
+   } else if (axis == 1) {
       nir_def *x = nir_channel(&b, wg, 0);
       nir_def *nx = nir_channel(&b, grid, 0);
       nir_def *complete =
@@ -1830,7 +1880,7 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
    if (gemm16)
       widen_cmat_sums(nir);
    if (gemm16 && !robust_ssbo)
-      NIR_PASS(_, nir, pair_row_tiles);
+      NIR_PASS(_, nir, schedule_product_tiles);
 
    tiled16 = !gemm16;
    /* Every candidate if possible, else those of one element size: matrices of

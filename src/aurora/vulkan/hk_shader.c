@@ -20149,6 +20149,15 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        agx_workgroup_split_size(nir, launch_size))
       NIR_PASS(_, nir, agx_nir_lower_workgroup_split, launch_size);
 
+   /* The tile pass proved that only the subgroup position matters.
+    * Keep the API shape for indirect dispatch and pipeline statistics.
+    */
+   if (sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE &&
+       nir->info.cs.coalesce_cmat_agx) {
+      launch_size[0] = 1024;
+      launch_size[1] = launch_size[2] = 1;
+   }
+
    struct blob mono_blob;
    if (capture_g17p_preopt_mono)
       blob_init(&mono_blob);

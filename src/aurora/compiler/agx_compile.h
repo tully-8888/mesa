@@ -406,9 +406,8 @@ struct agx_shader_info {
    /* Workgroup size */
    uint16_t workgroup_size[3];
 
-   /* Hardware workgroup size for a direct launch in groups: workgroup_size, or
-    * the smaller shape of agx_nir_lower_workgroup_split(). Zero (not set by
-    * the driver) means workgroup_size. */
+   /* Hardware workgroup size for a direct launch in groups after splitting
+    * or coalescing. Zero means the API workgroup_size. */
    uint16_t launch_size[3];
 
    /* Exact AGX3 direct-launch ShaderInfo producers. Resource-info queries

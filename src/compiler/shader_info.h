@@ -631,6 +631,11 @@ typedef struct shader_info {
           */
          bool has_split_control_barriers:1;
 
+         /* AGX lowered independent cooperative matrix tiles to use the
+          * subgroup position in the grid, allowing a wider direct launch.
+          */
+         bool coalesce_cmat_agx:1;
+
          /**
           * Number of bytes of shared imageblock memory per thread. Currently,
           * this requires that the workgroup size is 32x32x1 and that

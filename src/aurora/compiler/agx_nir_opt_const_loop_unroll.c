@@ -628,10 +628,12 @@ matrix_factor(const struct const_counted_loop *cl, unsigned max_factor)
    } else {
       /* Unpaired half tiles lose locality on long streams. Only extend
        * the window past 256 steps when sharing A across adjacent tiles.
+       * Eight paired steps amortize address arithmetic while retaining
+       * the same occupancy as four on G17S.
        */
       if (halves != loads || cl->trips < 64 || (!pair && cl->trips > 256))
          return 0;
-      factor = pair ? 4 : 2;
+      factor = pair ? 8 : 2;
    }
 
    for (unsigned f = factor; f >= 2; f /= 2) {
