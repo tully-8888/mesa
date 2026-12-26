@@ -270,6 +270,8 @@ enum agx_chip_quirk {
    AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES = 1 << 18,
    /* Firmware requires periodic compute kicks to prevent starvation. */
    AGX_QUIRK_COMPUTE_KICK_PREEMPT = 1 << 20,
+   /* Use vector device stores at the end of alternating bulk fills. */
+   AGX_QUIRK_GLOBAL_BULK_FILL = 1 << 21,
    /* GEN1 ray-tracing and mesh paths are enabled without separate classic
     * kernel feature gating. Only for G17P: on 27.2 firmware the A18 Pro takes
     * the M5 command set, for which the kernel does not report
@@ -415,7 +417,8 @@ enum agx_chip_quirk {
      AGX_RECORDS_M5 | AGX_RECORD_HAL300_NATIVE_CAPTURE,                        \
      AGX_QUIRKS_M5 | AGX_QUIRK_M5_PATHS, __VA_ARGS__)                          \
    X(G17S, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300, AGX_RECORDS_M5,  \
-     AGX_QUIRKS_M5 | AGX_QUIRK_M5_LAYER_OPERAND, __VA_ARGS__)                  \
+     AGX_QUIRKS_M5 | AGX_QUIRK_M5_LAYER_OPERAND |                              \
+        AGX_QUIRK_GLOBAL_BULK_FILL, __VA_ARGS__)                              \
    X(G17C, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300, AGX_RECORDS_M5,  \
      AGX_QUIRKS_M5 | AGX_QUIRK_M5_LAYER_OPERAND |                              \
         AGX_QUIRK_COMPUTE_KICK_PREEMPT, __VA_ARGS__)                                  \
@@ -2128,6 +2131,12 @@ static inline bool
 agx_chip_native_mixed_epilog(enum agx_chip chip)
 {
    return agx_chip_is_agx3d(chip);
+}
+
+static inline bool
+agx_chip_global_bulk_fill(enum agx_chip chip)
+{
+   return agx_chip_info(chip)->quirks & AGX_QUIRK_GLOBAL_BULK_FILL;
 }
 
 /* Large buffer-to-buffer copies (>= 32 MiB, >= 64 MiB combined working set)
