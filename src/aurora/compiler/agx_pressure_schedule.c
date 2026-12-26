@@ -17,6 +17,7 @@
 #include "agx_compiler.h"
 #include "agx_shader_profile.h"
 #include "agx3_fixed_dependencies.h"
+#include "agx3_matrix_core.h"
 #include "agx_opcodes.h"
 
 struct sched_use_entry {
@@ -814,6 +815,124 @@ compact_fragment_order(const agx_context *ctx, agx_block *block, unsigned nodes,
           (!growth && nodes <= 32 && peak >= 24 && peak <= 32);
 }
 
+/* An unrolled loop of INT8 matrix products over a 2x2 block of tiles. Every
+ * K step reads eight words into four operand pairs for four products.
+ */
+#define INT8_STEP_LOADS    8
+#define INT8_STEP_PRODUCTS 4
+#define INT8_MAX_STEPS     4
+
+struct int8_steps {
+   agx_instr *loads[INT8_MAX_STEPS * INT8_STEP_LOADS];
+   agx_instr *products[INT8_MAX_STEPS * INT8_STEP_PRODUCTS];
+
+   /* Index of the first product reading each load */
+   unsigned first_use[INT8_MAX_STEPS * INT8_STEP_LOADS];
+   unsigned nr_loads, nr_products;
+};
+
+/* Match the loop body while it is still in source order. Later steps must
+ * load from the addresses of the first one plus a displacement, so that every
+ * address is known before the first product, and nothing but pure copies may
+ * separate the steps. The loads can then move up to any earlier step.
+ */
+static bool
+match_int8_steps(const agx_context *ctx, agx_block *block, struct int8_steps *t)
+{
+   if (!block->loop_header || ctx->stage != MESA_SHADER_COMPUTE || !ctx->key ||
+       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       ctx->key->dev.emit_agx3d || ctx->is_preamble || ctx->ra_budget_cut ||
+       !ctx->nir || !ctx->nir->info.cs.has_cooperative_matrix)
+      return false;
+
+   const agx_instr *pairs[ARRAY_SIZE(t->loads) / 2];
+   unsigned n = 0, m = 0, nr_pairs = 0;
+
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         if (n == ARRAY_SIZE(t->loads) ||
+             m != n / INT8_STEP_LOADS * INT8_STEP_PRODUCTS || I->coherent ||
+             agx_index_size_16(I->dest[0]) != 2)
+            return false;
+
+         if (n >= INT8_STEP_LOADS) {
+            const agx_instr *first = t->loads[n % INT8_STEP_LOADS];
+            if (first->nr_srcs != I->nr_srcs)
+               return false;
+            agx_foreach_src(I, s) {
+               if (I->src[s].type == AGX_INDEX_REGISTER ||
+                   !agx_is_equiv(I->src[s], first->src[s]))
+                  return false;
+            }
+         }
+         t->first_use[n] = ~0u;
+         t->loads[n++] = I;
+      } else if (I->op == AGX_OPCODE_MATMAD16_AGX3) {
+         if (m == ARRAY_SIZE(t->products) ||
+             n != (m / INT8_STEP_PRODUCTS + 1) * INT8_STEP_LOADS ||
+             !agx3_matrix_input_is_int8(I->matrix_type & 0xf) ||
+             !agx3_matrix_input_is_int8((I->matrix_type >> 4) & 0xf))
+            return false;
+
+         for (unsigned p = 0; p < nr_pairs; ++p) {
+            if (!agx_is_equiv(pairs[p]->dest[0], I->src[0]) &&
+                !agx_is_equiv(pairs[p]->dest[0], I->src[1]))
+               continue;
+            for (unsigned l = n - INT8_STEP_LOADS; l < n; ++l) {
+               if (agx_is_equiv(pairs[p]->src[0], t->loads[l]->dest[0]) ||
+                   agx_is_equiv(pairs[p]->src[1], t->loads[l]->dest[0]))
+                  t->first_use[l] = MIN2(t->first_use[l], m);
+            }
+         }
+         t->products[m++] = I;
+      } else if (I->op == AGX_OPCODE_COLLECT) {
+         if (I->nr_srcs == 2) {
+            if (nr_pairs == ARRAY_SIZE(pairs))
+               return false;
+            pairs[nr_pairs++] = I;
+         }
+      } else if (m && I->op != AGX_OPCODE_MOV && I->op != AGX_OPCODE_SPLIT) {
+         /* The rest of the body follows the last product. */
+         break;
+      }
+   }
+
+   t->nr_loads = n;
+   t->nr_products = m;
+   if (n < 2 * INT8_STEP_LOADS || n % INT8_STEP_LOADS ||
+       m != n / INT8_STEP_LOADS * INT8_STEP_PRODUCTS)
+      return false;
+
+   for (unsigned l = 0; l < n; ++l) {
+      if (t->first_use[l] == ~0u)
+         return false;
+   }
+
+   return true;
+}
+
+/* Sinking a load to its first use makes the products wait for memory. Issue
+ * it one product less than a full step ahead instead. The next step's loads
+ * then run while the current products do, and a pair arrives about when the
+ * one it replaces is read for the last time. Loads may pass one another, as
+ * there is no store between them.
+ */
+static bool
+schedule_int8_steps(const agx_context *ctx, agx_block *block)
+{
+   struct int8_steps t;
+   if (!match_int8_steps(ctx, block, &t))
+      return false;
+
+   for (unsigned l = INT8_STEP_LOADS; l < t.nr_loads; ++l) {
+      agx_instr *before = t.products[t.first_use[l] - (INT8_STEP_PRODUCTS - 1)];
+      list_del(&t.loads[l]->link);
+      list_addtail(&t.loads[l]->link, &before->link);
+   }
+
+   return true;
+}
+
 enum pressure_result {
    PRESSURE_INCOMPLETE,
    PRESSURE_UNCHANGED,
@@ -855,6 +974,15 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    }
 
    clear_block_live(s->live, block, ctx->alloc);
+
+   /* agx_ilp_schedule() places these loads. Leave the steps intact for it. */
+   struct int8_steps steps;
+   if (!orig_excess && match_int8_steps(ctx, block, &steps)) {
+      if (out_peak)
+         *out_peak = live_out_halves + orig_max_pressure;
+      return PRESSURE_UNCHANGED;
+   }
+
    U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
       BITSET_SET(s->live, v);
 
@@ -6052,6 +6180,8 @@ agx_ilp_schedule(agx_context *ctx)
 
    agx_foreach_block(ctx, block) {
       if (block->index >= nr_blocks)
+         continue;
+      if (schedule_int8_steps(ctx, block))
          continue;
       const bool pf_loop_pure_load =
          pf_subpeak_only && in_loop[block->index] && agx3_pf_compute && dynamic &&

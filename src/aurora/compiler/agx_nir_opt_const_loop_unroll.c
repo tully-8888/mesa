@@ -535,22 +535,22 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
    return true;
 }
 
-/* Two successive K tiles can share their address arithmetic: the second
- * tile's displacement often fits directly in the device load. Budget
- * up to four accumulators (64 half-registers) and two sets of
- * eight input words (32 halves) for the top occupancy tier. Leave
- * register-only, shared-memory and floating-point products alone.
+/* Successive K steps of an integer matrix product can share their address
+ * arithmetic when the displacements fit in the device loads, and unrolling
+ * them lets agx_ilp_schedule() overlap one step's loads with the products of
+ * the step before. Only take the shape for which that was measured to pay: a
+ * 2x2 block of tiles, four products of eight input words. Leave smaller and
+ * register-only bodies, shared memory and floating-point products alone.
  *
  * A matrix product observes the active lanes. Only copy a straight-line
  * body with a single, constant-trip exit, so every lane takes the same
  * copies in the same order. No other subgroup operations are allowed.
  */
 static unsigned
-matrix_factor(const struct const_counted_loop *cl)
+matrix_factor(const struct const_counted_loop *cl, unsigned max_factor)
 {
    nir_block *header = nir_loop_first_block(cl->loop);
-   if (!cl->bottom || cl->trips % 2 ||
-       nir_cf_node_next(&header->cf_node) != &cl->nif->cf_node)
+   if (!cl->bottom || nir_cf_node_next(&header->cf_node) != &cl->nif->cf_node)
       return 0;
 
    unsigned products = 0, loads = 0, size = 0;
@@ -598,7 +598,15 @@ matrix_factor(const struct const_counted_loop *cl)
       }
    }
 
-   return products && loads ? 2 : 0;
+   if (products != 4 || loads != 8)
+      return 0;
+
+   for (unsigned f = 4; f >= 2; f /= 2) {
+      if (f <= max_factor && cl->trips % f == 0)
+         return f;
+   }
+
+   return 0;
 }
 
 static unsigned
@@ -1195,7 +1203,7 @@ find_const_unroll_candidate(nir_function_impl *impl, struct exec_list *list,
 
          const bool matrix =
             impl->function->shader->info.cs.has_cooperative_matrix;
-         const unsigned f = matrix ? matrix_factor(&cl)
+         const unsigned f = matrix ? matrix_factor(&cl, max_factor)
                                    : choose_exact_factor(&cl, max_factor);
          if (f) {
             nir_metadata_require(impl, nir_metadata_block_index |
