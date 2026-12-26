@@ -2328,7 +2328,9 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
       }
    }
 
-   if (agx_stage_buffer_read(rsrc, usage, box)) {
+   if (agx_stage_buffer_read(rsrc, usage, box) &&
+       agx_precomp_launchable(ctx, LIBAGX_COPY_UINT4) &&
+       agx_precomp_launchable(ctx, LIBAGX_COPY_UCHAR)) {
       /* Match the source's alignment within 16 bytes, as above */
       const unsigned misalign = box->x & 0xf;
       struct pipe_resource *staging =

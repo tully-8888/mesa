@@ -1622,7 +1622,8 @@ agx_copy_tiled_levels(struct agx_context *ctx, struct agx_resource *dst,
    u_box_3d((int)dstx, (int)dsty, (int)dstz, src_box->width, src_box->height,
             src_box->depth, &dst_box);
 
-   if (dst->bo == src->bo || !agx_is_whole_tiled_level(src, src_level, src_box) ||
+   if (dst->bo == src->bo || !agx_precomp_launchable(ctx, LIBAGX_COPY_UINT4) ||
+       !agx_is_whole_tiled_level(src, src_level, src_box) ||
        !agx_is_whole_tiled_level(dst, dst_level, &dst_box))
       return false;
 
@@ -1642,10 +1643,9 @@ agx_copy_tiled_levels(struct agx_context *ctx, struct agx_resource *dst,
 
    const unsigned count = (unsigned)(size / 16);
    for (unsigned z = 0; z < (unsigned)src_box->depth; ++z) {
-      struct agx_batch *batch = agx_get_compute_batch(ctx);
+      struct agx_batch *batch = agx_get_compute_batch_with_cdm_space(ctx, 1);
       if (unlikely(!batch))
          return false;
-      agx_batch_init_state(batch);
       agx_batch_reads(batch, src);
       agx_batch_writes(batch, dst, dst_level);
       libagx_copy_uint4(batch, agx_1d(agx_copy_uint4_threads_x(count)),
@@ -1673,12 +1673,13 @@ agx_clear_texture(struct pipe_context *pctx, struct pipe_resource *tex,
 
    if (util_is_power_of_two_nonzero(texel_B) && texel_B <= 16 &&
        layout->format == tex->format &&
+       agx_precomp_launchable(ctx, LIBAGX_FILL_UINT4) &&
        agx_is_whole_tiled_level(rsrc, level, box) &&
        /* The kernel indexes uint4s across all layers with a 32-bit offset. */
        layout->layer_stride_B / 16 <= UINT32_MAX &&
        (uint64_t)(box->depth - 1) * (layout->layer_stride_B / 16) +
              ail_get_level_size_B(layout, level) / 16 <= UINT32_MAX) {
-      struct agx_batch *batch = agx_get_compute_batch(ctx);
+      struct agx_batch *batch = agx_get_compute_batch_with_cdm_space(ctx, 1);
 
       if (likely(batch)) {
          const unsigned count =
@@ -1687,7 +1688,6 @@ agx_clear_texture(struct pipe_context *pctx, struct pipe_resource *tex,
          for (unsigned i = 0; i < sizeof(v); i += texel_B)
             memcpy((uint8_t *)v + i, data, texel_B);
 
-         agx_batch_init_state(batch);
          agx_batch_writes(batch, rsrc, level);
          libagx_fill_uint4(
             batch, agx_2d(agx_fill_uint4_threads_x(count), box->depth),
