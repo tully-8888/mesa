@@ -3927,7 +3927,8 @@ init_optimal_keys(struct zink_screen *screen)
                           /* Bypassing missing native line stippling support for Turnip as it shows no regressions */
                           (!screen->driver_workarounds.no_linestipple || zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP) &&
                           !screen->driver_workarounds.no_linesmooth &&
-                          screen->info.maint5_props.polygonModePointSize &&
+                          (screen->info.maint5_props.polygonModePointSize ||
+                           (screen->info.have_EXT_shader_object && screen->info.feats.features.geometryShader)) &&
                           !screen->driver_compiler_workarounds.lower_robustImageAccess2 &&
                           !screen->driconf.emulate_point_smooth &&
                           !screen->driver_compiler_workarounds.needs_zs_shader_swizzle;
@@ -3949,7 +3950,8 @@ init_optimal_keys(struct zink_screen *screen)
       CHECK_OR_PRINT(have_EXT_provoking_vertex);
       if (screen->driver_workarounds.no_linesmooth)
          fprintf(stderr, "driver does not support smooth lines\n");
-      CHECK_OR_PRINT(maint5_props.polygonModePointSize);
+      if (!screen->info.have_EXT_shader_object || !screen->info.feats.features.geometryShader)
+         CHECK_OR_PRINT(maint5_props.polygonModePointSize);
       if (!(screen->robustness & ZINK_ROBUSTNESS_IMAGE2))
          fprintf(stderr, "zink: driver does not support robustImageAccess2\n");
       if (!(screen->robustness & ZINK_ROBUSTNESS_BUFFER))

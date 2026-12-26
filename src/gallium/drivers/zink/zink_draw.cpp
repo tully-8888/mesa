@@ -995,7 +995,7 @@ zink_draw_atoms(struct zink_context *ctx,
             ctx->gfx_pipeline_state.gfx_prim_mode = mode;
             /* with optimal keys, only these can need a generated geometry shader or have one to unbind */
             if (!screen->optimal_keys || ctx->is_generated_gs_bound || mode == MESA_PRIM_QUADS ||
-                zink_get_gs_key(ctx)->lower_gl_point ||
+                zink_get_last_vertex_key(ctx)->lower_gl_point ||
                 (ctx->gfx_stages[MESA_SHADER_VERTEX] && ctx->gfx_stages[MESA_SHADER_VERTEX]->has_edgeflags))
                zink_set_primitive_emulation_keys(ctx);
 
@@ -1039,6 +1039,7 @@ zink_draw_atoms(struct zink_context *ctx,
             }
             zink_set_atom_dirty(ctx, ZINK_ATOM_PUSH_CONSTANTS,
                                 ctx->shader_reads_basevertex || !screen->optimal_keys ||
+                                zink_get_last_vertex_key(ctx)->lower_gl_point ||
                                 (ctx->curr_program->shaders[MESA_SHADER_TESS_CTRL] &&
                                  ctx->curr_program->shaders[MESA_SHADER_TESS_CTRL]->non_fs.is_generated));
             break;
@@ -1079,27 +1080,24 @@ zink_draw_atoms(struct zink_context *ctx,
                                  &ctx->tess_levels[0]);
             }
 
-            if (!screen->optimal_keys) {
-               if (zink_get_fs_key(ctx)->lower_line_stipple ||
-                   zink_get_gs_key(ctx)->lower_gl_point ||
-                   zink_get_fs_key(ctx)->lower_line_smooth) {
+            if (zink_get_last_vertex_key(ctx)->lower_gl_point ||
+                (!screen->optimal_keys && (zink_get_fs_key(ctx)->lower_line_stipple ||
+                                           zink_get_fs_key(ctx)->lower_line_smooth))) {
+               float viewport_scale[2] = {
+                  ctx->vp_state.viewport_states[0].scale[0],
+                  ctx->vp_state.viewport_states[0].scale[1]
+               };
+               VKCTX(CmdPushConstants)(bs->cmdbuf,
+                                       ctx->curr_program->base.layout,
+                                       VK_SHADER_STAGE_ALL_GRAPHICS,
+                                       offsetof(struct zink_gfx_push_constant, viewport_scale),
+                                       sizeof(float) * 2, &viewport_scale);
 
+               if (!screen->optimal_keys) {
                   assert(zink_get_gs_key(ctx)->lower_line_stipple ==
                          zink_get_fs_key(ctx)->lower_line_stipple);
-
                   assert(zink_get_gs_key(ctx)->lower_line_smooth ==
                          zink_get_fs_key(ctx)->lower_line_smooth);
-
-                  float viewport_scale[2] = {
-                     ctx->vp_state.viewport_states[0].scale[0],
-                     ctx->vp_state.viewport_states[0].scale[1]
-                  };
-                  VKCTX(CmdPushConstants)(bs->cmdbuf,
-                                          ctx->curr_program->base.layout,
-                                          VK_SHADER_STAGE_ALL_GRAPHICS,
-                                          offsetof(struct zink_gfx_push_constant, viewport_scale),
-                                          sizeof(float) * 2, &viewport_scale);
-
                   uint32_t stipple = ctx->rast_state->base.line_stipple_pattern;
                   stipple |= ctx->rast_state->base.line_stipple_factor << 16;
                   VKCTX(CmdPushConstants)(bs->cmdbuf,
