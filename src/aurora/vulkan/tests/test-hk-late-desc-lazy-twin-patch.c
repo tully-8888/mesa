@@ -1844,7 +1844,15 @@ test_tier1_and_emulation(enum agx_chip chip, bool tier1_first)
       CHECK(memcmp(tier1, recorded, 40));
    }
 
+   /* Merely creating a sampler must not patch a scoped descriptor buffer.
+    * Only writing its custom border into the buffer triggers emulation. */
    p_atomic_set(&f->pdev.border_emulation, 1);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(!p_atomic_read(&f->cmd.lazy_twin_patched_border));
+   CHECK(!memcmp(site->record, tier1_first ? tier1 : recorded, 40));
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
          VK_SUCCESS);
    CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 1);
