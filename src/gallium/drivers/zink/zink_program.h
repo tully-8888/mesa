@@ -594,6 +594,11 @@ zink_sanitize_optimal_key(struct zink_shader **shaders, uint32_t val)
       k.val = zink_shader_key_optimal_no_tcs(val);
    if (!zink_shader_uses_samples(shaders[MESA_SHADER_FRAGMENT]))
       k.fs.samples = false;
+   /* Inversion only affects a point coordinate load. Legacy texcoord
+    * replacement can introduce one even when the shader had none. */
+   if (k.fs.point_coord_yinvert && !k.fs.coord_replace_bits &&
+       !BITSET_TEST(shaders[MESA_SHADER_FRAGMENT]->info.system_values_read, SYSTEM_VALUE_POINT_COORD))
+      k.fs.point_coord_yinvert = false;
    k.fs.color_mode = zink_sanitize_fs_color_mode(shaders[MESA_SHADER_FRAGMENT], k.fs.color_mode, true);
    return k.val;
 }
