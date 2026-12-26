@@ -935,12 +935,6 @@ opt_readonly_array_copies_impl(nir_function_impl *impl)
          if (len < 2 || len > MAX_RO_ARRAY_LEAVES)
             continue;
 
-         unsigned size = 0;
-         UNUSED unsigned align = 0;
-         glsl_get_natural_size_align_bytes(var->type, &size, &align);
-         if (size <= AGX_SCRATCH_ARRAY_THRESHOLD_B)
-            continue;
-
          const struct glsl_type *elem_type = glsl_get_array_element(var->type);
          const struct glsl_type *leaf_type = NULL;
          unsigned cols = 1;
@@ -954,8 +948,17 @@ opt_readonly_array_copies_impl(nir_function_impl *impl)
             continue;
          }
 
-         if (glsl_type_is_boolean(leaf_type) ||
+         /* Cooperative matrices pass the scalar test but have no natural
+          * size. Reject them before measuring the array for scratch.
+          */
+         if (glsl_type_is_cmat(leaf_type) || glsl_type_is_boolean(leaf_type) ||
              (uint64_t)len * cols > MAX_RO_ARRAY_LEAVES)
+            continue;
+
+         unsigned size = 0;
+         UNUSED unsigned align = 0;
+         glsl_get_natural_size_align_bytes(var->type, &size, &align);
+         if (size <= AGX_SCRATCH_ARRAY_THRESHOLD_B)
             continue;
 
          if (!mem_ctx) {

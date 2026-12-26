@@ -1462,6 +1462,17 @@ cmat16_builder()
 
 } /* namespace */
 
+TEST(AGX3Cmat, SkipMatrixArraysBeforeScratchSizing)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_builder b = cmat16_builder();
+   auto *tile = make_cmat_type(GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A);
+   nir_local_variable_create(b.impl, glsl_array_type(tile, 2, 0), "tiles");
+   EXPECT_FALSE(agx_nir_opt_readonly_array_copies(b.shader));
+   ralloc_free(b.shader);
+   glsl_type_singleton_decref();
+}
+
 /* A subgroup owns two A rows of tiles and two B columns. Only pair
  * workgroups when one dimension advances B by exactly two tile widths.
  */
