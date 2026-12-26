@@ -1531,7 +1531,7 @@ tile_stride(nir_scalar s, nir_def *id, nir_def *iv, unsigned axis,
 }
 
 static nir_block *
-int8_product_loop_body(nir_loop *loop, nir_def **induction)
+product_loop_body(nir_loop *loop, nir_def **induction, unsigned *k)
 {
    /* The two workgroups must take exactly the same iterations. Only the
     * induction variable carries SSA state. Matrices are still derefs here.
@@ -1595,6 +1595,7 @@ int8_product_loop_body(nir_loop *loop, nir_def **induction)
        nir_src_comp_as_uint(add->src[1].src, add->src[1].swizzle[0]) != 16)
       return NULL;
 
+   *k = nir_src_comp_as_uint(cmp->src[1].src, cmp->src[1].swizzle[0]);
    *induction = &iv->def;
    return body;
 }
@@ -1619,7 +1620,8 @@ pair_row_tiles(nir_shader *nir)
       return false;
 
    nir_def *iv;
-   nir_block *body = int8_product_loop_body(nir_cf_node_as_loop(node), &iv);
+   unsigned k;
+   nir_block *body = product_loop_body(nir_cf_node_as_loop(node), &iv, &k);
    if (!body)
       return false;
 
@@ -1629,6 +1631,7 @@ pair_row_tiles(nir_shader *nir)
     */
    nir_def *id = NULL;
    unsigned products = 0, stores = 0, loads_a = 0, loads_b = 0;
+   const unsigned side = 64;
    unsigned axis = 2; /* Not determined until the first load. */
    unsigned budget = 256;
    nir_block *blocks[] = {start, body, end};
@@ -1679,7 +1682,8 @@ pair_row_tiles(nir_shader *nir)
                                    nir_var_mem_ssbo) ||
                 d.rows != 16 || d.cols != 16 ||
                 (d.element_type != GLSL_TYPE_INT8 &&
-                 d.element_type != GLSL_TYPE_UINT8))
+                 d.element_type != GLSL_TYPE_UINT8 &&
+                 d.element_type != GLSL_TYPE_FLOAT16))
                return false;
 
             nir_deref_instr *ptr = nir_src_as_deref(intr->src[1]);
@@ -1695,7 +1699,7 @@ pair_row_tiles(nir_shader *nir)
             }
 
             /* A must be invariant along the pairing axis. B must advance by
-             * two 16-byte tiles and stay invariant along the other axis.
+             * two 16-element tiles and stay invariant along the other axis.
              */
             unsigned n =
                d.use == GLSL_CMAT_USE_B ? stride[1] != 0 : stride[1] == 0;
@@ -1704,6 +1708,16 @@ pair_row_tiles(nir_shader *nir)
                     ? stride[n] != 32 || stride[1 - n] != 0
                     : stride[n] != 0 || !stride[1 - n]))
                return false;
+            /* Half-width inputs double the working set. Pair only long
+             * four-step loops with a B pitch aligned to a full band of
+             * transposed pairs. Partial bands lose B reuse at this width.
+             */
+            if (d.element_type == GLSL_TYPE_FLOAT16 && d.use == GLSL_CMAT_USE_B) {
+               if (n != 1 || k < 4096 || k % 64 ||
+                   !nir_src_is_const(intr->src[2]) ||
+                   nir_src_as_uint(intr->src[2]) % (side * 2 * 32))
+                  return false;
+            }
             axis = n;
             loads_a += d.use == GLSL_CMAT_USE_A;
             loads_b += d.use == GLSL_CMAT_USE_B;
@@ -1711,7 +1725,8 @@ pair_row_tiles(nir_shader *nir)
          }
          case nir_intrinsic_cmat_muladd:
             if (blocks[i] != body ||
-                matrix_desc(intr->src[0]).element_type != GLSL_TYPE_INT)
+                (matrix_desc(intr->src[0]).element_type != GLSL_TYPE_INT &&
+                 matrix_desc(intr->src[0]).element_type != GLSL_TYPE_FLOAT))
                return false;
             products++;
             break;
@@ -1755,7 +1770,6 @@ pair_row_tiles(nir_shader *nir)
     * subgroups visit consecutive B columns. Leave partial regions alone.
     */
    if (axis == 1) {
-      const unsigned side = 64;
       nir_def *x = nir_channel(&b, wg, 0);
       nir_def *nx = nir_channel(&b, grid, 0);
       nir_def *complete =
