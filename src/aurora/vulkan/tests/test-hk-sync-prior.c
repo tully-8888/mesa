@@ -18163,6 +18163,40 @@ test_split_random(void)
    }
 }
 
+/* Replacing three non-tail clears with two moves their streams before the
+ * downstream render while their footprints still sit at the array tail.
+ */
+static void
+test_replace_clear_run(void)
+{
+   struct hk_cmd_buffer *cmd = split_cmd(split_device(AGX_CHIP_G17S));
+   static struct hk_image img[SPLIT_IMAGES];
+   split_images(img);
+   struct hk_cs *old[3], *replacement[2];
+   for (unsigned i = 0; i < ARRAY_SIZE(old); ++i)
+      old[i] = exec_scope_render(cmd, &img[i], NULL);
+   struct hk_cs *later = exec_scope_render(cmd, &img[3], NULL);
+   struct hk_sync_state saved = cmd->sync;
+   size_t size = cmd->sync_pass_records.size;
+   for (unsigned i = 0; i < ARRAY_SIZE(replacement); ++i)
+      replacement[i] = exec_scope_render(cmd, &img[i], NULL);
+
+   hk_sync_replace_vdm_run(cmd, old, ARRAY_SIZE(old), replacement,
+                           ARRAY_SIZE(replacement), &saved, size);
+   unsigned live = 0;
+   bool valid = true;
+   util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record, r) {
+      if (!r->last)
+         continue;
+      live++;
+      valid &= r->first == r->last &&
+               (r->last == later || r->last == replacement[0] ||
+                r->last == replacement[1]);
+   }
+   T("in-place clear batches leave no footprint on a removed stream",
+     valid && live == 3 && cmd->sync_pass_records_monotonic);
+}
+
 /* A long recording the way renders that became dispatches leave it behind:
  * every render has streams ahead of it and is taken off the list again. It is
  * recorded twice. Before every step the second one drops what hk_sync.c knows
@@ -22585,6 +22619,7 @@ main(void)
    test_split_chain_writer();
    test_split_copy_compute_chain();
    test_split_random();
+   test_replace_clear_run();
    test_long_recordings();
    test_ta_split_preserved_with_leading_chain();
    printf("RESULT checks=%u failures=%u\n", tests, failures);

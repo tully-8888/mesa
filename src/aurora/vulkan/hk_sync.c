@@ -822,10 +822,11 @@ waits_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
 
 static void
 records_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
-                       struct hk_cs *to, bool drop_singleton)
+                       struct hk_cs *to, bool drop_singleton,
+                       bool records_moving)
 {
    bool replaced_last = false;
-   const bool monotonic = cmd->sync_pass_records_monotonic;
+   const bool monotonic = cmd->sync_pass_records_monotonic && !records_moving;
    util_dynarray_foreach_reverse(&cmd->sync_pass_records,
                                  struct hk_sync_pass_record, rec) {
       /* This and every earlier instance ended before the stream. */
@@ -7701,7 +7702,7 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
               (!prev || prev->sync.seq < st->pass_tile_first->sync.seq)) {
       st->pass_tile_last = st->pass_tile_first;
    }
-   records_replace_stream(cmd, cs, prev, true);
+   records_replace_stream(cmd, cs, prev, true, false);
 
    struct list_head *const first = first_referrer(cmd, cs);
    list_for_each_entry_from(struct hk_cs, it, first, &cmd->control_streams,
@@ -8407,7 +8408,7 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
       return;
    }
 
-   records_replace_stream(cmd, from, into, false);
+   records_replace_stream(cmd, from, into, false, false);
    list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
       if (it != into && it != from) {
          replace_pointer(&it->sync.dep[sq].cut, from, into);
@@ -8654,7 +8655,10 @@ hk_sync_replace_vdm_run(struct hk_cmd_buffer *cmd,
       for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
          replace_pointer(&st->last_heap_slot[hs][HK_SYNC_VDM], o, last_new);
       xfer_replace_stream(st, o, last_new);
-      records_replace_stream(cmd, o, last_new, true);
+      /* In-place replacements already have their new sequence numbers, but
+       * their records are still at the tail until we splice them below. A
+       * lower number there cannot rule out an earlier record naming o. */
+      records_replace_stream(cmd, o, last_new, true, in_place);
       for (unsigned d = 0; d < cmd->state.deferred_clear_count; ++d) {
          replace_pointer(
             &cmd->state.deferred_clear[d].gfx_dep[HK_SYNC_VDM].cut, o,
