@@ -3608,6 +3608,8 @@ struct hk_cs {
    /* Patch sites recorded in this stream (hk_cmd_buffer::alias_sites),
     * which a merge moves with its bytes. */
    uint32_t alias_sites;
+   /* Candidate first index. Interleaving and compaction can break the run. */
+   uint32_t first_alias_site;
 
    /* One-based index in cmd->lazy_twin_sites. Indices survive array growth
     * and let a CDM merge visit just the sites in the source stream. */
@@ -4887,8 +4889,7 @@ void hk_g17p_queue_mesh_skip_link(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 void *hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
                                  uint64_t target, bool vdm);
 
-static inline void hk_cmd_buffer_move_alias_sites(struct hk_cmd_buffer *cmd,
-                                                  const void *from,
+static inline void hk_cmd_buffer_move_alias_sites(const struct hk_cs *src,
                                                   const void *from_end,
                                                   uint8_t *to, size_t skip);
 
@@ -5123,9 +5124,14 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    assert(!a->timestamp.end.handle);
    a->m5_matrix_ops |= b->m5_matrix_ops;
 
-   const size_t b_size = (uint8_t *)b_current - (uint8_t *)b->start;
+   /* Only the source must be contiguous. After a jump the destination's
+    * current chunk still has space for more launches. Filling it avoids a
+    * chain of jumps that would make every source BO need a full clean. */
+   const size_t b_size = b->stream_linked ? 0 :
+      (uint8_t *)b_current - (uint8_t *)b->start;
    const size_t remaining = (uint8_t *)a->end - (uint8_t *)a->current;
-   const bool inline_b = !a->stream_linked && !b->stream_linked &&
+   const bool inline_b = !b->stream_linked &&
+                         (!a->stream_linked || a->chunk.cpu) &&
                          hk_cs_space_fits(remaining, b_size,
                                           AGX_CDM_STREAM_LINK_LENGTH);
 
@@ -5143,10 +5149,11 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          b->leading_barrier_end &&
          (uint8_t *)b->leading_barrier_end ==
             (uint8_t *)b->start + AGX3_CDM_BARRIER_SIZE;
+      const uint8_t *chunk = a->stream_linked ? a->chunk.cpu : a->start;
       const bool a_ends_with_barrier =
          ((uint8_t *)a->current == (uint8_t *)a->strong_flush_end ||
           (uint8_t *)a->current == (uint8_t *)a->weak_barrier_end) &&
-         (uint8_t *)a->current - (uint8_t *)a->start >= AGX3_CDM_BARRIER_SIZE;
+         dst - chunk >= AGX3_CDM_BARRIER_SIZE;
       const size_t b_skip = (b_opens_with_barrier && a_ends_with_barrier)
                                ? AGX3_CDM_BARRIER_SIZE
                                : 0;
@@ -5167,8 +5174,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       /* b's patch sites are in the copy now. Submit packing copies other
        * command buffers' streams, whose sites stay with their recording. */
       if (b->alias_sites && a->cmd == b->cmd)
-         hk_cmd_buffer_move_alias_sites(a->cmd, b->start, b_current, dst,
-                                        b_skip);
+         hk_cmd_buffer_move_alias_sites(b, b_current, dst, b_skip);
       a->alias_pin =
          b->alias_pin && a->cmd == b->cmd
             ? dst + ((uint8_t *)b->alias_pin - (uint8_t *)b->start) - b_skip
@@ -6731,6 +6737,7 @@ struct hk_cmd_buffer {
 
    struct {
       struct hk_uploader main, usc, root, vdm, streams;
+      struct agx_ptr unused_vdm_root;
    } uploader;
 
    /* Command-pool slab spans leased by this command buffer's VDM uploader and
@@ -7072,23 +7079,37 @@ struct hk_alias_site {
    uint32_t value;
 };
 
-/* Moves the patch sites of cmd in [from, from_end), copied to `to` without
- * their first `skip` bytes, which were folded into the record just before
- * `to` (hk_cs_merge_cdm_until()). */
+/* Most streams record their patch sites consecutively. Validate the entire
+ * run before moving it: another stream can interleave sites, and discarding
+ * a stream can compact the array. Fall back to the full search in that case. */
 static inline void
-hk_cmd_buffer_move_alias_sites(struct hk_cmd_buffer *cmd, const void *from,
-                               const void *from_end, uint8_t *to, size_t skip)
+hk_cmd_buffer_move_alias_sites(const struct hk_cs *src, const void *from_end,
+                               uint8_t *to, size_t skip)
 {
-   util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, site) {
-      const uint8_t *word = (const uint8_t *)site->word;
-      if (word < (const uint8_t *)from || word >= (const uint8_t *)from_end)
+   const struct util_dynarray *array = &src->cmd->alias_sites;
+   struct hk_alias_site *sites = array->data;
+   const uintptr_t base = (uintptr_t)src->start;
+   const size_t size = (uintptr_t)from_end - base;
+   unsigned count = util_dynarray_num_elements(array, struct hk_alias_site);
+   const unsigned first = src->first_alias_site;
+   if (first < count && src->alias_sites <= count - first) {
+      unsigned n = 0;
+      while (n < src->alias_sites && (uintptr_t)sites[first + n].word - base < size)
+         n++;
+      if (n == src->alias_sites) {
+         sites += first;
+         count = n;
+      }
+   }
+
+   for (unsigned i = 0; i < count; ++i) {
+      const uintptr_t offset = (uintptr_t)sites[i].word - base;
+      if (offset >= size)
          continue;
 
-      /* A site in the folded leading record moves to the trailing record
-       * that absorbed it. */
-      const size_t offset = word - (const uint8_t *)from;
-      site->word = (uint32_t *)(offset < skip ? to - AGX3_CDM_BARRIER_SIZE
-                                              : to + offset - skip);
+      /* A folded leading barrier moves to the record that absorbed it. */
+      sites[i].word = (uint32_t *)(offset < skip ? to - AGX3_CDM_BARRIER_SIZE
+                                                 : to + offset - skip);
    }
 }
 
@@ -8963,8 +8984,13 @@ hk_cs_create(struct hk_cmd_buffer *cmd, bool compute)
 {
    /* Allocate root control stream */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   struct agx_ptr root =
-      hk_pool_cs_alloc(cmd, hk_cs_root_size(dev->dev.chip, compute), 1024);
+   struct agx_ptr root;
+   if (!compute && cmd->uploader.unused_vdm_root.cpu) {
+      root = cmd->uploader.unused_vdm_root;
+      cmd->uploader.unused_vdm_root = (struct agx_ptr){0};
+   } else {
+      root = hk_pool_cs_alloc(cmd, hk_cs_root_size(dev->dev.chip, compute), 1024);
+   }
    return root.cpu ? hk_cs_create_at(cmd, compute, root) : NULL;
 }
 
