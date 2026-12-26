@@ -13516,6 +13516,8 @@ static bool
 agx_m5_precomp_buffer_ops(enum libagx_program program)
 {
    switch (program) {
+   case LIBAGX_COPY_BUFFER_BULK:
+   case LIBAGX_FILL_BUFFER_BULK:
    case LIBAGX_COPY_UINT4:
    case LIBAGX_COPY_UCHAR:
    case LIBAGX_FILL_UINT4:

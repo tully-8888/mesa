@@ -45,6 +45,29 @@ libagx_copy_uint4(global uint4 *dest, global uint4 *src, uint count_uint4)
    }
 }
 
+/* A bulk buffer sweep has one thread per uint4. Traversing the same
+ * range in the opposite direction reuses the most recently cached lines.
+ */
+KERNEL(64)
+libagx_copy_buffer_bulk(global uint4 *dest, global const uint4 *src,
+                        uint count, uint reverse)
+{
+   uint i = cl_global_id.x;
+   if (i < count) {
+      uint index = reverse ? count - 1 - i : i;
+      dest[index] = src[index];
+   }
+}
+
+KERNEL(64)
+libagx_fill_buffer_bulk(global uint4 *dest, uint count, uint reverse,
+                        uint a, uint b, uint c, uint d)
+{
+   uint i = cl_global_id.x;
+   if (i < count)
+      dest[reverse ? count - 1 - i : i] = (uint4)(a, b, c, d);
+}
+
 KERNEL(32)
 libagx_copy_uint(global uint32_t *dest, global uint32_t *src)
 {

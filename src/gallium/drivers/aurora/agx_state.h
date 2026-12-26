@@ -1536,6 +1536,9 @@ struct agx_context {
    struct blitter_context *blitter;
    struct asahi_blitter compute_blitter;
 
+   /* Alternate large buffer sweeps independently on each context. */
+   bool reverse_copy, reverse_fill;
+
    /* A multisample resolve the application asked for that has not run yet, see
     * agx_defer_resolve(). Owns its resources; src.resource is NULL if none. */
    struct pipe_blit_info late_resolve;
@@ -1906,6 +1909,19 @@ static inline struct agx_device *
 agx_device(struct pipe_screen *p)
 {
    return &(agx_screen(p)->dev);
+}
+
+/* Below a cache-sized working set the sweep direction matters little.
+ * A copy reaches the same working set with half the payload of a fill.
+ */
+static inline bool
+agx_use_bulk_sweep(struct agx_context *ctx, unsigned size,
+                   enum libagx_program program)
+{
+   unsigned minimum = program == LIBAGX_COPY_BUFFER_BULK ? 16 : 32;
+   return size >= (minimum << 20) &&
+          agx_chip_global_bulk_fill(agx_device(ctx->base.screen)->chip) &&
+          agx_precomp_launchable(ctx, program);
 }
 
 #define perf_debug(dev, ...)                                                   \

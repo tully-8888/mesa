@@ -1557,8 +1557,15 @@ agx_copy_buffer_range(struct pipe_context *pctx, struct pipe_resource *dst,
       unsigned uint4s = size / 16;
       unsigned bytes = uint4s * 16;
 
-      libagx_copy_uint4(batch, agx_1d(agx_copy_uint4_threads_x(uint4s)),
-                        AGX_BARRIER_ALL, dst_addr, src_addr, uint4s);
+      struct agx_context *ctx = agx_context(pctx);
+      if (agx_use_bulk_sweep(ctx, bytes, LIBAGX_COPY_BUFFER_BULK)) {
+         libagx_copy_buffer_bulk(batch, agx_1d(uint4s), AGX_BARRIER_ALL,
+                                 dst_addr, src_addr, uint4s, ctx->reverse_copy);
+         ctx->reverse_copy = !ctx->reverse_copy;
+      } else {
+         libagx_copy_uint4(batch, agx_1d(agx_copy_uint4_threads_x(uint4s)),
+                           AGX_BARRIER_ALL, dst_addr, src_addr, uint4s);
+      }
 
       dst_addr += bytes;
       src_addr += bytes;
