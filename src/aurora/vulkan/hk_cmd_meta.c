@@ -11138,14 +11138,35 @@ hk_g17p_fill_buffer_pbe(struct hk_cmd_buffer *cmd, VkBuffer buffer,
     * costs the same as from the start, so other fills see no difference. The
     * counter is the device's rather than the command buffer's so that fills
     * recorded one per command buffer alternate too. */
-   const struct {
+   const bool global_tail = agx_chip_global_bulk_fill(dev->dev.chip);
+   struct fill_push {
       uint32_t elements;
       uint32_t data;
       uint32_t reverse;
-   } push = {size / 16, data, p_atomic_inc_return(&dev->g17p_fills) & 1};
+      uint32_t pbe_elements;
+      uint64_t address;
+   } push = {
+      .elements = size / 16,
+      .data = data,
+      .reverse = p_atomic_inc_return(&dev->g17p_fills) & 1,
+      .pbe_elements = size / 16,
+   };
+
+   /* A repeated fill starts where the previous sweep ended. Use device
+    * stores for the last 2 MiB to keep this region hot. Streaming the
+    * entire range through L2 slows queued fills. Keep the two store paths
+    * on disjoint cache lines in both directions. */
+   if (global_tail) {
+      push.address = vk_meta_buffer_address(&dev->vk, buffer, offset, size);
+      if (size >= HK_G17P_FILL_PBE_MIN_SIZE &&
+          !((push.address | size) & (AIL_CACHELINE - 1)))
+         push.pbe_elements -= (2u << 20) / 16;
+   }
+
    const VkPushConstantRange push_range = {
       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-      .size = sizeof(push),
+      .size = global_tail ? sizeof(push)
+                          : offsetof(struct fill_push, pbe_elements),
    };
    VkPipelineLayout layout;
    VkResult result = vk_meta_get_pipeline_layout(
@@ -11179,11 +11200,24 @@ hk_g17p_fill_buffer_pbe(struct hk_cmd_buffer *cmd, VkBuffer buffer,
       nir_def *texel = nir_bcsel(
          &b, reverse, nir_isub(&b, nir_iadd_imm(&b, elements, -1), index),
          index);
+      if (global_tail) {
+         nir_def *limit = nir_load_push_constant(
+            &b, 1, 32, nir_imm_int(&b, offsetof(struct fill_push, pbe_elements)));
+         nir_push_if(&b, nir_uge(&b, index, limit));
+         nir_def *address = nir_load_push_constant(
+            &b, 1, 64, nir_imm_int(&b, offsetof(struct fill_push, address)));
+         nir_def *byte = nir_ishl_imm(&b, nir_u2u64(&b, texel), 4);
+         nir_store_global(&b, nir_replicate(&b, value, 4),
+                          nir_iadd(&b, address, byte), .align_mul = 16);
+         nir_push_else(&b, NULL);
+      }
       nir_image_deref_store(
          &b, &nir_build_deref_var(&b, image)->def, nir_pad_vec4(&b, texel),
          nir_imm_int(&b, 0), nir_replicate(&b, value, 4), nir_imm_int(&b, 0),
          .image_dim = GLSL_SAMPLER_DIM_BUF, .image_array = false,
          .format = PIPE_FORMAT_R32G32B32A32_UINT, .src_type = nir_type_uint32);
+      if (global_tail)
+         nir_pop_if(&b, NULL);
       nir_pop_if(&b, NULL);
 
       const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
@@ -11246,7 +11280,7 @@ hk_g17p_fill_buffer_pbe(struct hk_cmd_buffer *cmd, VkBuffer buffer,
    disp->CmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 layout, 0, 1, &write);
    disp->CmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                          0, sizeof(push), &push);
+                          0, push_range.size, &push);
    disp->CmdDispatch(cb, DIV_ROUND_UP(push.elements, 64), 1, 1);
 }
 
