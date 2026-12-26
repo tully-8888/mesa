@@ -258,28 +258,20 @@ stage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
                   hk_ensure_cs_has_space(
                      cmd, cs,
                      (uint8_t *)stage->current - (uint8_t *)stage->start);
-               const bool linked = cs->stream_linked;
-               cs->stream_linked &= !copy;
                if (!hk_cs_merge_cdm(cs, stage))
                   vk_command_buffer_set_error(&cmd->vk,
                                               VK_ERROR_OUT_OF_HOST_MEMORY);
-               cs->stream_linked |= linked;
             }
          } else if (cs) {
             /* Copy a one-chunk stage into the current chunk, so its root takes
-             * the next batch instead of fresh roots on every flush.
-             * hk_cs_merge_cdm() copies only into an unlinked stream, but the
-             * copy needs no more than room in the chunk being written. */
+             * the next batch instead of fresh roots on every flush. */
             const bool copy = !stage->stream_linked;
             if (copy)
                hk_ensure_cs_has_space(
                   cmd, cs, (uint8_t *)stage->current - (uint8_t *)stage->start);
-            const bool linked = cs->stream_linked;
-            cs->stream_linked &= !copy;
             if (!hk_cs_merge_cdm(cs, stage))
                vk_command_buffer_set_error(&cmd->vk,
                                            VK_ERROR_OUT_OF_HOST_MEMORY);
-            cs->stream_linked |= linked;
 
             /* The next stage reads what this one wrote. No chunk link may come
              * between the copy and this, which needs no room. Stages writing

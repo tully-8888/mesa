@@ -3513,6 +3513,12 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       hk_m5_superset_clear(cmd);
    hk_sync_forget_stream(cmd, vdm_cs);
    list_del(&vdm_cs->node);
+   /* The compute dispatch replaced this pass before its first draw. Keep
+    * its unused root for the next render in this recording. The stream
+    * uploader owns the backing BO until command buffer reset. */
+   if (!vdm_cs->stream_linked && !vdm_cs->calls_stream &&
+       !vdm_cs->alias_sites && !vdm_cs->sparse_sites && !vdm_cs->lazy_twin_sites)
+      cmd->uploader.unused_vdm_root = vdm_cs->chunk;
    hk_cs_recycle_for_cmd(cmd, vdm_cs);
    cmd->current_cs.gfx = NULL;
    cmd->state.fs2cs.pending = false;

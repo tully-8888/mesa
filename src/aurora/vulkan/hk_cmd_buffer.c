@@ -2089,6 +2089,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->uploader.vdm.capacity = 0;
    cmd->uploader.vdm.vdm_alias = 0;
    cmd->uploader.vdm.cpu_cached = false;
+   cmd->uploader.unused_vdm_root = (struct agx_ptr){0};
    cmd->uploader.streams.current_bo = NULL;
    cmd->uploader.streams.map = NULL;
    cmd->uploader.streams.base = 0;

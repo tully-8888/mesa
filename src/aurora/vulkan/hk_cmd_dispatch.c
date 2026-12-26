@@ -1467,6 +1467,9 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
             .word = word,
             .value = dev->host_alias.flush_word,
          };
+         if (!cs->alias_sites)
+            cs->first_alias_site =
+               site - (struct hk_alias_site *)cmd->alias_sites.data;
          cs->alias_sites++;
          /* A following launch must not drop the record (application
           * dispatch barrier elision, hk_tess_batch_stage()). */

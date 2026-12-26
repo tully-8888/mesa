@@ -150,6 +150,32 @@ check_merge_alias_sites(void)
    assert(a.alias_sites == 2);
    util_dynarray_fini(&cmd.alias_sites);
 
+   /* A jump left room in the current chunk, separate from the root. The
+    * source's two sites straddle one belonging to a different stream, so
+    * the candidate run must fall back without moving that other site. */
+   uint8_t root[16] = {0};
+   init_tail(&a, a_bytes, sizeof(a_bytes), false);
+   a.cmd = &cmd;
+   a.start = root;
+   a.stream_linked = true;
+   a.chunk.cpu = a_bytes;
+   b.first_alias_site = 1;
+   cmd.alias_sites = UTIL_DYNARRAY_INIT;
+   const struct hk_alias_site other = {(uint32_t *)root, memory_flush};
+   util_dynarray_append(&cmd.alias_sites, other);
+   util_dynarray_append(&cmd.alias_sites, opener);
+   util_dynarray_append(&cmd.alias_sites, other);
+   util_dynarray_append(&cmd.alias_sites, flush);
+   const unsigned before = links;
+   hk_cs_merge_cdm(&a, &b);
+   sites = cmd.alias_sites.data;
+   assert(links == before && a.stream_linked && a.start == root);
+   assert(a.chunk.cpu == a_bytes && a.current == a_tail + 16);
+   assert(sites[0].word == other.word && sites[2].word == other.word);
+   assert((uint8_t *)sites[1].word == a_tail);
+   assert((uint8_t *)sites[3].word == a_tail + AGX3_CDM_BARRIER_SIZE + LAUNCH_BYTES);
+   util_dynarray_fini(&cmd.alias_sites);
+
    init_tail(&a, a_bytes, sizeof(a_bytes), false);
    init_opener(&b, b_bytes, sizeof(b_bytes), false, false);
    a.cmd = b.cmd = &cmd;
