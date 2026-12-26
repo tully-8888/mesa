@@ -747,8 +747,8 @@ zink_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
 
       bool lower_gl_point = !screen->info.maint5_props.polygonModePointSize;
       lower_gl_point &= ctx->rast_state->base.fill_front == PIPE_POLYGON_MODE_POINT;
-      if (zink_get_gs_key(ctx)->lower_gl_point != lower_gl_point)
-         zink_set_gs_key(ctx)->lower_gl_point = lower_gl_point;
+      if (zink_get_last_vertex_key(ctx)->lower_gl_point != lower_gl_point)
+         zink_set_last_vertex_key(ctx)->lower_gl_point = lower_gl_point;
 
       if (ctx->gfx_pipeline_state.dyn_state1.front_face != ctx->rast_state->front_face) {
          ctx->gfx_pipeline_state.dyn_state1.front_face = ctx->rast_state->front_face;

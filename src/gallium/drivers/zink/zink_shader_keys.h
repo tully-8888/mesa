@@ -34,7 +34,8 @@ struct zink_vs_key_base {
    bool push_drawid : 1;
    bool robust_access : 1;
    bool strip_psiz : 1; //drop the psiz output that the frontend injected
-   uint8_t pad : 3;
+   bool lower_gl_point : 1;
+   uint8_t pad : 2;
 };
 
 struct zink_vs_key {
@@ -63,7 +64,6 @@ struct zink_gs_key {
    uint8_t pad;
    bool lower_line_stipple : 1;
    bool lower_line_smooth : 1;
-   bool lower_gl_point : 1;
    bool line_rectangular : 1;
    unsigned lower_pv_mode : 2;
    // not hashed

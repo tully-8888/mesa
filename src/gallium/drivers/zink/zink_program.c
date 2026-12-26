@@ -635,9 +635,16 @@ zink_gfx_program_update(struct zink_context *ctx)
       mesa_shader_stage pstage = ctx->last_vertex_stage->info.stage;
       ctx->dirty_gfx_stages |= BITFIELD_BIT(pstage);
       memcpy(&ctx->gfx_pipeline_state.shader_keys.key[pstage].key.vs_base,
-             &ctx->gfx_pipeline_state.shader_keys.last_vertex.key.vs_base,
+             zink_get_last_vertex_key(ctx),
              sizeof(struct zink_vs_key_base));
       ctx->last_vertex_stage_dirty = false;
+   }
+   if (zink_screen(ctx->base.screen)->optimal_keys) {
+      /* A generated GS uses the full variant cache for the entire program.
+       * Keep the other stages' keys, including point-coordinate inversion. */
+      struct zink_gfx_pipeline_state *state = &ctx->gfx_pipeline_state;
+      state->shader_keys.key[MESA_SHADER_FRAGMENT].key.fs_base = state->shader_keys_optimal.key.fs;
+      state->shader_keys.key[MESA_SHADER_TESS_CTRL].key.tcs = state->shader_keys_optimal.key.tcs;
    }
    if (ctx->gfx_dirty) {
       struct zink_gfx_program *prog = NULL;
@@ -3155,7 +3162,7 @@ zink_set_primitive_emulation_keys(struct zink_context *ctx)
 
    if (lower_line_stipple || lower_line_smooth ||
        lower_edge_flags || lower_quad_prim ||
-       lower_pv_mode || zink_get_gs_key(ctx)->lower_gl_point) {
+       lower_pv_mode || zink_get_last_vertex_key(ctx)->lower_gl_point) {
       mesa_shader_stage prev_vertex_stage =
          ctx->gfx_stages[MESA_SHADER_TESS_EVAL] ?
             MESA_SHADER_TESS_EVAL : MESA_SHADER_VERTEX;

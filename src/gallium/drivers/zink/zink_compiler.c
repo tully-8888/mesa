@@ -4233,15 +4233,6 @@ zink_shader_compile(struct zink_screen *screen, bool can_shobj, struct zink_shad
                need_optimize = true;
             }
 
-            if (zink_gs_key(key)->lower_gl_point) {
-               NIR_PASS(_, nir, lower_gl_point_gs);
-               need_optimize = true;
-            }
-
-            if (zink_gs_key(key)->lower_pv_mode) {
-               NIR_PASS(_, nir, lower_pv_mode_gs, zink_gs_key(key)->lower_pv_mode);
-               need_optimize = true; //TODO verify that this is required
-            }
             break;
 
          default:
@@ -4253,6 +4244,16 @@ zink_shader_compile(struct zink_screen *screen, bool can_shobj, struct zink_shad
       case MESA_SHADER_VERTEX:
       case MESA_SHADER_TESS_EVAL:
       case MESA_SHADER_GEOMETRY:
+         if (zs->info.stage == MESA_SHADER_GEOMETRY) {
+            if (zink_vs_key_base(key)->lower_gl_point) {
+               NIR_PASS(_, nir, lower_gl_point_gs);
+               need_optimize = true;
+            }
+            if (!screen->optimal_keys && zink_gs_key(key)->lower_pv_mode) {
+               NIR_PASS(_, nir, lower_pv_mode_gs, zink_gs_key(key)->lower_pv_mode);
+               need_optimize = true;
+            }
+         }
          if (zink_vs_key_base(key)->last_vertex_stage) {
             if (!zink_vs_key_base(key)->clip_halfz && !screen->info.have_EXT_depth_clip_control) {
                NIR_PASS(_, nir, nir_lower_clip_halfz);
