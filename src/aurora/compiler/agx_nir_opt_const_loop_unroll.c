@@ -9,7 +9,7 @@
  * bit-pack accumulator strength reduction.
  *
  * When a loop's exact trip count N is a compile-time multiple of F (F in
- * {4, 8}), replicating the loop body F times in place requires neither a
+ * {2, 4, 8}), replicating the loop body F times in place requires neither a
  * runtime guard nor a remainder tail loop.
  *
  * For a [0, 32) unit-stepped loop accumulating bits into a zero-initialized
@@ -516,7 +516,7 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
       trips = 1 + more;
    }
 
-   if (trips < 4 || trips > 64)
+   if (trips < 4)
       return false;
 
    *out = (struct const_counted_loop){
@@ -535,9 +535,78 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
    return true;
 }
 
+/* Two successive K tiles can share their address arithmetic: the second
+ * tile's displacement often fits directly in the device load. Budget
+ * up to four accumulators (64 half-registers) and two sets of
+ * eight input words (32 halves) for the top occupancy tier. Leave
+ * register-only, shared-memory and floating-point products alone.
+ *
+ * A matrix product observes the active lanes. Only copy a straight-line
+ * body with a single, constant-trip exit, so every lane takes the same
+ * copies in the same order. No other subgroup operations are allowed.
+ */
+static unsigned
+matrix_factor(const struct const_counted_loop *cl)
+{
+   nir_block *header = nir_loop_first_block(cl->loop);
+   if (!cl->bottom || cl->trips % 2 ||
+       nir_cf_node_next(&header->cf_node) != &cl->nif->cf_node)
+      return 0;
+
+   unsigned products = 0, loads = 0, size = 0;
+   nir_foreach_instr(instr, header) {
+      if (instr->type == nir_instr_type_phi ||
+          instr->type == nir_instr_type_load_const)
+         continue;
+
+      /* Bound growth before address lowering and scalar cleanup. */
+      if (++size > 128)
+         return 0;
+      if (instr->type == nir_instr_type_alu)
+         continue;
+      if (instr->type != nir_instr_type_intrinsic)
+         return 0;
+
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) &
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+         return 0;
+
+      switch (intr->intrinsic) {
+      case nir_intrinsic_cmat_muladd_agx: {
+         const nir_alu_type a = nir_intrinsic_src_type(intr);
+         const nir_alu_type b = nir_intrinsic_src_type2(intr);
+         if ((a != nir_type_int8 && a != nir_type_uint8) ||
+             (b != nir_type_int8 && b != nir_type_uint8) ||
+             intr->def.num_components != 8 || intr->def.bit_size != 32 ||
+             ++products > 4)
+            return 0;
+         break;
+      }
+      case nir_intrinsic_load_global:
+         if (intr->def.num_components != 1 || intr->def.bit_size != 32 ||
+             ++loads > 8)
+            return 0;
+         break;
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_subgroup_invocation:
+         break;
+      default:
+         return 0;
+      }
+   }
+
+   return products && loads ? 2 : 0;
+}
+
 static unsigned
 choose_exact_factor(const struct const_counted_loop *cl, unsigned max_factor)
 {
+   if (cl->trips > 64)
+      return 0;
+
    bool has_load = false;
    int size = count_unrollable_body(cl->loop, cl->nif, &has_load);
    if (size < 20 || !has_load)
@@ -1121,9 +1190,14 @@ find_const_unroll_candidate(nir_function_impl *impl, struct exec_list *list,
             return true;
 
          struct const_counted_loop cl;
-         unsigned f = 0;
-         if (analyze_const_counted_loop(loop, &cl) &&
-             (f = choose_exact_factor(&cl, max_factor))) {
+         if (!analyze_const_counted_loop(loop, &cl))
+            break;
+
+         const bool matrix =
+            impl->function->shader->info.cs.has_cooperative_matrix;
+         const unsigned f = matrix ? matrix_factor(&cl)
+                                   : choose_exact_factor(&cl, max_factor);
+         if (f) {
             nir_metadata_require(impl, nir_metadata_block_index |
                                           nir_metadata_dominance);
             if (!nir_block_is_unreachable(nir_loop_predecessor_block(loop))) {
@@ -1145,7 +1219,7 @@ bool
 agx_nir_opt_const_loop_unroll(nir_shader *shader, unsigned max_factor,
                               unsigned *widest)
 {
-   if (max_factor < 4 || shader->info.cs.has_cooperative_matrix)
+   if (max_factor < (shader->info.cs.has_cooperative_matrix ? 2 : 4))
       return false;
 
    bool any = false;
@@ -1172,9 +1246,9 @@ agx_nir_opt_const_loop_unroll(nir_shader *shader, unsigned max_factor,
          nir_lower_reg_intrinsics_to_ssa_impl(impl);
          nir_index_ssa_defs(impl);
 
-         if (maybe_bitpack_asc)
+         if (f >= 4 && maybe_bitpack_asc)
             strength_reduce_unrolled_bitpack(impl, cl.loop, f, cl.bottom, false);
-         else if (maybe_bitpack_desc)
+         else if (f >= 4 && maybe_bitpack_desc)
             strength_reduce_unrolled_bitpack(impl, cl.loop, f, cl.bottom, true);
 
          n++;

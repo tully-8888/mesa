@@ -17225,7 +17225,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * bit-pack accumulator strength reduction (zero runtime guard or dead tail
     * loop). */
    if (has_loops && compute_opts && m5_unroll_factor >= 4 &&
-       !nir->info.internal) {
+       !nir->info.internal &&
+       (!nir->info.cs.has_cooperative_matrix || (m5 && !g18_scans))) {
       bool const_unrolled = false;
       NIR_PASS(const_unrolled, nir, agx_nir_opt_const_loop_unroll,
                m5_unroll_factor, m5_unroll_widest);
@@ -37821,10 +37822,17 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
       !agx_compile_should_abort() &&
       key->dev.encoding == AGX_ISA_ENCODING_AGX3B && widest >= 2 &&
       (!ok || out->info.nr_gprs > AGX3B_NUM_REGS / 2);
+   /* Paired matrix iterations keep more address registers live. Compare
+    * against the original loop if that crossed an occupancy boundary.
+    */
+   const bool matrix_pair =
+      widest == 2 && clone_src->info.stage == MESA_SHADER_COMPUTE &&
+      clone_src->info.cs.has_cooperative_matrix;
    const bool try_compact_agx3c =
       !agx_compile_should_abort() &&
       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && widest >= 2 &&
-      (!ok || out->info.ra_spill_ops > 0 || out->info.ra_spill_bytes > 0);
+      (!ok || out->info.ra_spill_ops > 0 || out->info.ra_spill_bytes > 0 ||
+       (matrix_pair && first < full));
    if (try_compact_agx3b || try_compact_agx3c) {
       nir_shader *compact_nir =
          owned_clone ? owned_clone : nir_shader_clone(NULL, clone_src);
