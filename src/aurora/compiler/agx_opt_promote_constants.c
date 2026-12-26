@@ -686,7 +686,7 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
       }
    }
 
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+   if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
        (I->op == AGX_OPCODE_IF_FCMP || I->op == AGX_OPCODE_WHILE_FCMP ||
         I->op == AGX_OPCODE_BREAK_IF_FCMP)) {
       if (ctx->is_preamble || I->nr_srcs != 2 || s != 1 ||
@@ -695,7 +695,17 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
           I->src[0].memory || agx_channels(I->src[0]) != 1 ||
           I->src[1].abs || I->src[1].neg || I->src[1].memory)
          return false;
+      /* On AGX3C, leave IF_FCMP constant promotion to the late round so it
+       * does not displace <256 uniforms ahead of agx_lower_uniform_sources(). */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
+         return false;
    }
+
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       (I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_WHILE_ICMP ||
+        I->op == AGX_OPCODE_BREAK_IF_ICMP) &&
+       uniform >= 256)
+      return false;
 
    if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
         I->op == AGX_OPCODE_ST_VARY && s == 1) ||
@@ -709,7 +719,7 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
       return false;
    }
 
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+   if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
        agx3b_is_unary_float_op(I->op)) {
       if (s != 0 || I->nr_srcs != 1 || uniform >= AGX_NUM_UNIFORMS)
          return false;
@@ -1211,24 +1221,51 @@ late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
          I->op == AGX_OPCODE_ASR)))
       return agx3_integer_accepts_uniform(ctx, I, s, uniform, size);
 
+   if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+       agx3b_is_unary_float_op(I->op)) {
+      if (s != 0 || I->nr_srcs != 1 || uniform >= AGX_NUM_UNIFORMS ||
+          agx3b_avoids_half_float_uniform_in_loop(ctx, I, size,
+                                                  block_in_loop))
+         return false;
+      agx_instr candidate = *I;
+      agx_index src0 = agx_replace_index(I->src[0], agx_uniform(uniform, size));
+      candidate.src = &src0;
+      return agx3b_uniform_unary_float_instruction(ctx, &candidate, false,
+                                                   NULL);
+   }
+
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
-      if (agx3b_is_unary_float_op(I->op)) {
-         if (s != 0 || I->nr_srcs != 1 || uniform >= AGX_NUM_UNIFORMS ||
-             agx3b_avoids_half_float_uniform_in_loop(ctx, I, size,
-                                                     block_in_loop))
-            return false;
-         agx_instr candidate = *I;
-         agx_index src0 = agx_replace_index(I->src[0], agx_uniform(uniform, size));
-         candidate.src = &src0;
-         return agx3b_uniform_unary_float_instruction(ctx, &candidate, false,
-                                                      NULL);
-      }
       if (agx3b_avoids_half_float_uniform_in_loop(ctx, I, size, block_in_loop))
          return false;
       return (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
               I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HADD ||
               I->op == AGX_OPCODE_HMUL || I->op == AGX_OPCODE_HFMA) &&
              agx3b_float_accepts_uniform(ctx, I, s, uniform, size);
+   }
+
+   if (I->op == AGX_OPCODE_IF_FCMP || I->op == AGX_OPCODE_WHILE_FCMP ||
+       I->op == AGX_OPCODE_BREAK_IF_FCMP) {
+      return !ctx->is_preamble && I->nr_srcs == 2 && s == 1 &&
+             I->src[0].type == AGX_INDEX_NORMAL &&
+             I->src[0].size == AGX_SIZE_32 && !I->src[0].abs &&
+             !I->src[0].neg && !I->src[0].memory &&
+             agx_channels(I->src[0]) == 1 && !I->src[1].abs &&
+             !I->src[1].neg && !I->src[1].memory &&
+             agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s,
+                                       uniform, size);
+   }
+
+   if ((I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_WHILE_ICMP ||
+        I->op == AGX_OPCODE_BREAK_IF_ICMP) &&
+       uniform >= 256) {
+      return !ctx->is_preamble && I->nr_srcs == 2 && s == 1 &&
+             I->src[0].type == AGX_INDEX_NORMAL &&
+             I->src[0].size == AGX_SIZE_32 && !I->src[0].abs &&
+             !I->src[0].neg && !I->src[0].memory &&
+             agx_channels(I->src[0]) == 1 && !I->src[1].abs &&
+             !I->src[1].neg && !I->src[1].memory &&
+             agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s,
+                                       uniform, size);
    }
 
    return (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
