@@ -1408,7 +1408,7 @@ hk_cmd_buffer_write_lazy_twin_patches(
    struct hk_device *dev = alloc->dev;
 
    if (alloc->bo && alloc->cached && alloc->offset)
-      util_flush_range_no_fence(alloc->map, alloc->offset);
+      util_flush_inval_range_no_fence(alloc->map, alloc->offset);
    if (!count)
       return;
 
