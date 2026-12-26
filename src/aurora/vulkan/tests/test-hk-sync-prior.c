@@ -3747,6 +3747,25 @@ test_evicted_footprint_subqueues(void)
    T("evicted without a subqueue fails closed",
      hk_sync_test_recent_conflict_parity(q, &whole, 20, &eng, &fo) &&
         eng == BITFIELD_MASK(HK_SYNC_NUM_SQ) && fo == 0);
+
+   /* Force the indexed path. A partial write anywhere in a long chain
+    * must upgrade that subqueue without widening the other one. */
+   q->evicted = 0;
+   q->recent_count = q->recent_next = 32;
+   for (unsigned i = 0; i < q->recent_count; ++i) {
+      q->recent[i] = (struct hk_sync_recent){
+         .fp = i == 17 ? partly : whole,
+         .point = 30,
+         .sq = i % 2 ? HK_SYNC_CDM : HK_SYNC_VDM,
+      };
+   }
+   T("mixed tile chains narrow only the whole-tile subqueue",
+     hk_sync_test_recent_conflict_parity(q, &whole, 20, &eng, &fo) &&
+        eng == (vdm | cdm) && fo == vdm);
+   q->recent_non_monotonic = true;
+   T("unordered tile chains narrow only the whole-tile subqueue",
+     hk_sync_test_recent_conflict_parity(q, &whole, 20, &eng, &fo) &&
+        eng == (vdm | cdm) && fo == vdm);
 }
 
 /* Identities of the images of test_vertex_image_excl(), never dereferenced. */

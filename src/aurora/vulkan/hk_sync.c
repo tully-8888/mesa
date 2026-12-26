@@ -291,9 +291,19 @@ tile_bloom_mask(const struct hk_sync_footprint *fp)
 }
 
 struct recent_tile_index {
-   uint16_t head[TILE_BUCKETS];
+   uint16_t head[TILE_BUCKETS][HK_SYNC_NUM_SQ];
    uint16_t next[HK_SYNC_RECENT_FOOTPRINTS];
 };
+
+static inline void
+recent_index_add(struct recent_tile_index *index, const struct hk_sync_queue *q,
+                 uint16_t i)
+{
+   const struct hk_sync_recent *r = &q->recent[i];
+   uint16_t *head = &index->head[tile_bucket(&r->fp)][r->sq];
+   index->next[i] = *head;
+   *head = i;
+}
 
 static inline bool
 va_ranges_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1)
@@ -11539,16 +11549,25 @@ recent_conflict(const struct hk_sync_queue *q, const struct hk_sync_footprint *f
       }
    }
    if (index) {
-      for (uint16_t i = index->head[tile_bucket(fp)]; i != UINT16_MAX;
-           i = index->next[i]) {
-         const struct hk_sync_recent *r = &q->recent[i];
-         const uint8_t engine = BITFIELD_BIT(r->sq);
-         if ((whole & engine) || !footprints_share_tile(&r->fp, fp))
+      /* A full dependency subsumes every other conflict on that subqueue.
+       * Keep the chains separate so a long run of writes to the same tile
+       * need not be walked again for every pass in this submission. */
+      const unsigned bucket = tile_bucket(fp);
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+         const uint8_t engine = BITFIELD_BIT(sq);
+         if (whole & engine)
             continue;
-         if (load_hazard_frag(q, r->sq, &r->fp, fp))
+         for (uint16_t i = index->head[bucket][sq]; i != UINT16_MAX;
+              i = index->next[i]) {
+            const struct hk_sync_recent *r = &q->recent[i];
+            if (!footprints_share_tile(&r->fp, fp))
+               continue;
+            if (!load_hazard_frag(q, r->sq, &r->fp, fp)) {
+               whole |= engine;
+               break;
+            }
             engines |= engine;
-         else
-            whole |= engine;
+         }
       }
    } else if (live_recent) {
       for (unsigned k = 0; k < live_recent_count; ++k) {
@@ -11594,8 +11613,7 @@ recent_build_live_accel(const struct hk_sync_queue *q, uint64_t completed,
       /* Normal submissions record monotonic timeline points, so all live
        * entries sit in a contiguous suffix ending at recent_next - 1. For
        * small live sets (e.g. depth-2 pipelining), scan those indices
-       * directly (gated by a 64-bit bloom) and avoid zeroing/populating the
-       * 1 KiB hash table. */
+       * directly (gated by a 64-bit bloom) and avoid building the tile index. */
       for (uint32_t k = 0; k < n; ++k) {
          const uint32_t idx =
             (q->recent_next + HK_SYNC_RECENT_FOOTPRINTS - 1 - k) %
@@ -11609,17 +11627,11 @@ recent_build_live_accel(const struct hk_sync_queue *q, uint64_t completed,
                continue;
             }
             memset(recent_index, 0xff, sizeof(*recent_index));
-            for (unsigned j = 0; j < live_recent_count; ++j) {
-               const uint16_t prev = live_recent[j];
-               const unsigned b = tile_bucket(&q->recent[prev].fp);
-               recent_index->next[prev] = recent_index->head[b];
-               recent_index->head[b] = prev;
-            }
+            for (unsigned j = 0; j < live_recent_count; ++j)
+               recent_index_add(recent_index, q, live_recent[j]);
             recent_has_index = true;
          }
-         const unsigned bucket = tile_bucket(&q->recent[idx].fp);
-         recent_index->next[idx] = recent_index->head[bucket];
-         recent_index->head[bucket] = (uint16_t)idx;
+         recent_index_add(recent_index, q, idx);
       }
       if (!recent_has_index)
          recent_has_live = true;
@@ -11629,9 +11641,7 @@ recent_build_live_accel(const struct hk_sync_queue *q, uint64_t completed,
          if (q->recent[i].point <= completed)
             continue;
          live_recent_bloom |= tile_bloom_mask(&q->recent[i].fp);
-         const unsigned bucket = tile_bucket(&q->recent[i].fp);
-         recent_index->next[i] = recent_index->head[bucket];
-         recent_index->head[bucket] = (uint16_t)i;
+         recent_index_add(recent_index, q, i);
       }
       recent_has_index = true;
    }
