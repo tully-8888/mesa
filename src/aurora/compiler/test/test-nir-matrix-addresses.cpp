@@ -104,6 +104,20 @@ class MatrixAddresses : public testing::Test {
       nir_store_agx(&b, value, base, offset, .format = PIPE_FORMAT_R32_UINT);
    }
 
+   /* The eight words that one K step of a 2x2 block of tiles reads */
+   std::vector<nir_def *>
+   int8_step_words(const struct loop &l,
+                   enum gl_access_qualifier access = ACCESS_NON_WRITEABLE)
+   {
+      nir_def *ptr = nir_iadd(&b, base, nir_u2u64(&b, l.counter));
+      std::vector<nir_def *> words;
+      for (unsigned i = 0; i < 8; ++i)
+         words.push_back(nir_load_global(&b, 1, 32,
+                                         nir_iadd_imm(&b, ptr, 4096 * i),
+                                         .access = access, .align_mul = 4));
+      return words;
+   }
+
    /* Multiply each pair of loads into an accumulator, and close the loop */
    void end(struct loop &l, const std::vector<nir_def *> &loads,
             bool multiply = true)
@@ -672,54 +686,65 @@ TEST_F(MatrixAddresses, KeepsAnyAddress)
    EXPECT_GT(improved, 100u);
 }
 
-TEST_F(MatrixAddresses, PairsExactInt8Iterations)
+TEST_F(MatrixAddresses, UnrollsExactInt8Steps)
 {
    for (unsigned trips : {255u, 256u, 258u}) {
-      reset();
-      b.shader->info.cs.has_cooperative_matrix = true;
-      limit = nir_imm_int(&b, 16 * trips);
-      struct loop l = begin(1);
-      nir_def *ptr = nir_iadd(&b, base, nir_u2u64(&b, l.counter));
-      end(l, {nir_load_global(&b, 1, 32, ptr, .align_mul = 4),
-              nir_load_global(&b, 1, 32, nir_iadd_imm(&b, ptr, 4),
-                              .align_mul = 4)});
-      store_all(l, limit);
+      for (unsigned cap : {1u, 2u, 4u, 8u}) {
+         reset();
+         b.shader->info.cs.has_cooperative_matrix = true;
+         limit = nir_imm_int(&b, 16 * trips);
+         struct loop l = begin(4);
+         end(l, int8_step_words(l));
+         store_all(l, limit);
+         nir_validate_shader(b.shader, "before unrolling");
 
-      nir_validate_shader(b.shader, "before pairing");
-      unsigned widest = 0;
-      const bool pair = trips % 2 == 0;
-      EXPECT_FALSE(agx_nir_opt_const_loop_unroll(b.shader, 1, &widest));
-      ASSERT_EQ(agx_nir_opt_const_loop_unroll(b.shader, 8, &widest), pair);
-      EXPECT_EQ(widest, pair ? 2u : 0u);
-      nir_validate_shader(b.shader, "after pairing");
-      EXPECT_FALSE(agx_nir_opt_const_loop_unroll(b.shader, 8, nullptr));
+         const unsigned factor = MIN2(cap, trips % 4 == 0   ? 4u
+                                           : trips % 2 == 0 ? 2u
+                                                            : 1u);
+         unsigned widest = 0;
+         ASSERT_EQ(agx_nir_opt_const_loop_unroll(b.shader, cap, &widest),
+                   factor > 1);
+         EXPECT_EQ(widest, factor > 1 ? factor : 0u);
+         nir_validate_shader(b.shader, "after unrolling");
+         EXPECT_FALSE(agx_nir_opt_const_loop_unroll(b.shader, cap, nullptr));
 
-      std::vector<nir_intrinsic_instr *> products;
-      nir_foreach_block_in_cf_node(block, &l.loop->cf_node) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_intrinsic &&
-                nir_instr_as_intrinsic(instr)->intrinsic ==
-                   nir_intrinsic_cmat_muladd_agx)
-               products.push_back(nir_instr_as_intrinsic(instr));
+         std::vector<nir_intrinsic_instr *> products;
+         nir_foreach_block_in_cf_node(block, &l.loop->cf_node) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_cmat_muladd_agx)
+                  products.push_back(nir_instr_as_intrinsic(instr));
+            }
          }
-      }
 
-      ASSERT_EQ(products.size(), pair ? 2u : 1u);
-      if (pair) {
-         EXPECT_EQ(products[1]->src[2].ssa, &products[0]->def);
+         /* Every step accumulates onto the one before it */
+         ASSERT_EQ(products.size(), 4 * factor);
+         for (unsigned i = 4; i < products.size(); ++i)
+            EXPECT_EQ(products[i]->src[2].ssa, &products[i - 4]->def);
       }
    }
 }
 
 TEST_F(MatrixAddresses, KeepsOtherLaneOperationsAndGuardedLoops)
 {
-   enum { Barrier, EarlyExit, Volatile, Wide, DontUnroll, Dynamic };
-   for (auto mode : {Barrier, EarlyExit, Volatile, Wide, DontUnroll, Dynamic}) {
+   enum {
+      None,
+      Barrier,
+      EarlyExit,
+      Volatile,
+      Narrow,
+      Wide,
+      DontUnroll,
+      Dynamic
+   };
+   for (auto mode : {None, Barrier, EarlyExit, Volatile, Narrow, Wide,
+                     DontUnroll, Dynamic}) {
       reset();
       b.shader->info.cs.has_cooperative_matrix = true;
       if (mode != Dynamic)
          limit = nir_imm_int(&b, 4096);
-      struct loop l = begin(mode == Wide ? 5 : 1);
+      struct loop l = begin(mode == Wide ? 5 : mode == Narrow ? 1 : 4);
       if (mode == DontUnroll)
          l.loop->control = nir_loop_control_dont_unroll;
       if (mode == Barrier)
@@ -727,12 +752,11 @@ TEST_F(MatrixAddresses, KeepsOtherLaneOperationsAndGuardedLoops)
                      .memory_scope = SCOPE_SUBGROUP);
       if (mode == EarlyExit)
          nir_break_if(&b, nir_ieq_imm(&b, l.counter, 240));
-      nir_def *ptr = nir_iadd(&b, base, nir_u2u64(&b, l.counter));
-      end(l, {nir_load_global(&b, 1, 32, ptr,
-                              .access = mode == Volatile ? ACCESS_VOLATILE
-                                                         : ACCESS_NON_WRITEABLE,
-                              .align_mul = 4)});
+      end(l, int8_step_words(
+                l, mode == Volatile ? ACCESS_VOLATILE : ACCESS_NON_WRITEABLE));
       nir_validate_shader(b.shader, "matrix loop exclusion");
-      EXPECT_FALSE(agx_nir_opt_const_loop_unroll(b.shader, 8, nullptr)) << mode;
+      EXPECT_EQ(agx_nir_opt_const_loop_unroll(b.shader, 8, nullptr),
+                mode == None)
+         << mode;
    }
 }

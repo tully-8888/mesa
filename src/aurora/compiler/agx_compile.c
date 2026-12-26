@@ -34687,16 +34687,19 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
    const bool try_compact_agx3b =
       key->dev.encoding == AGX_ISA_ENCODING_AGX3B && widest >= 2 &&
       (!ok || out->info.nr_gprs > AGX3B_NUM_REGS / 2);
-   /* Paired matrix iterations keep more address registers live. Compare
-    * against the original loop if that crossed an occupancy boundary.
+   /* Unrolled matrix steps prefetch the operands of the next one. That pays
+    * for one occupancy tier below the top. Compare against the original loop
+    * when it costs more.
     */
-   const bool matrix_pair =
-      widest == 2 && clone_src->info.stage == MESA_SHADER_COMPUTE &&
-      clone_src->info.cs.has_cooperative_matrix;
+   const bool matrix_unroll = clone_src->info.stage == MESA_SHADER_COMPUTE &&
+                              clone_src->info.cs.has_cooperative_matrix;
+   const unsigned matrix_floor = agx_occupancy_for_register_count(
+                                    agx_max_registers_for_occupancy(full) + 1)
+                                    .max_threads;
    const bool try_compact_agx3c =
       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && widest >= 2 &&
       (!ok || out->info.ra_spill_ops > 0 || out->info.ra_spill_bytes > 0 ||
-       (matrix_pair && first < full));
+       (matrix_unroll && first < matrix_floor));
    if (try_compact_agx3b || try_compact_agx3c) {
       nir_shader *compact_nir =
          owned_clone ? owned_clone : nir_shader_clone(NULL, clone_src);

@@ -6,6 +6,7 @@
 #include "agx_test.h"
 #include "agx_test_check.h"
 extern "C" {
+#include "agx3_matrix_core.h"
 #include "agx_debug.h"
 }
 
@@ -47,6 +48,80 @@ copy_shader_init(copy_shader *s, mesa_shader_stage stage, bool loop)
       agx_block_add_successor(entry, s->body);
       agx_block_add_successor(s->body, s->body);
       agx_block_add_successor(s->body, exit);
+   }
+}
+
+/* Unrolled INT8 products of a 2x2 block of tiles. Every load after the first
+ * step issues three products before the one that first reads it, whichever
+ * order the shader loads its operands in.
+ */
+TEST(M5MatrixSchedule, OverlapInt8Steps)
+{
+   /* Order of the operand pairs in memory: a0 b0 a1 b1, or a0 a1 b0 b1 */
+   static const unsigned a_pair[2][2] = {{0, 2}, {0, 1}};
+   static const unsigned b_pair[2][2] = {{1, 3}, {2, 3}};
+   static const unsigned first_use[2][4] = {{0, 0, 1, 2}, {0, 1, 0, 2}};
+
+   for (unsigned order = 0; order < 2; ++order) {
+      for (unsigned steps : {2u, 4u}) {
+         copy_shader s;
+         copy_shader_init(&s, MESA_SHADER_COMPUTE, true);
+         agx_builder *b = s.b;
+         agx_context *ctx = b->shader;
+         ctx->loop_count = 1;
+         ctx->nir->info.cs.has_cooperative_matrix = true;
+         agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+         b->cursor = agx_after_block(s.body);
+
+         agx_index acc[4] = {};
+         for (unsigned k = 0; k < steps; ++k) {
+            agx_index words[8], pairs[4];
+            for (unsigned i = 0; i < 8; ++i) {
+               words[i] = agx_temp(ctx, AGX_SIZE_32);
+               agx_instr *load =
+                  agx_device_load_to(b, words[i], base, agx_immediate(4 * i),
+                                     AGX_FORMAT_I32, 1, 0, false);
+               load->memory_byte_offset = 32 * k;
+            }
+            for (unsigned i = 0; i < 4; ++i) {
+               pairs[i] = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+               agx_instr *collect = agx_collect_to(b, pairs[i], 2);
+               collect->src[0] = words[2 * i];
+               collect->src[1] = words[2 * i + 1];
+            }
+            for (unsigned i = 0; i < 4; ++i) {
+               agx_index dst = agx_vec_temp(ctx, AGX_SIZE_32, 8);
+               unsigned type =
+                  AGX3_MATRIX_INPUT_S8 | (AGX3_MATRIX_INPUT_S8 << 4);
+               agx_matmad16_agx3_to(b, dst, pairs[a_pair[order][i & 1]],
+                                    pairs[b_pair[order][i >> 1]],
+                                    k ? acc[i] : agx_null(),
+                                    k ? type : type | AGX3_MATRIX_ZERO_ACCUM);
+               acc[i] = dst;
+            }
+         }
+         for (auto v : acc)
+            agx_unit_test(b, v);
+
+         agx_pressure_schedule(ctx);
+         agx_ilp_schedule(ctx);
+
+         unsigned loads = 0, products = 0;
+         agx_foreach_instr_in_block(s.body, I) {
+            if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+               const unsigned k = I->memory_byte_offset / 32;
+               const unsigned use =
+                  4 * k + first_use[order][I->src[1].value / 8];
+               EXPECT_EQ(products, k ? use - 3 : 0);
+               ++loads;
+            } else if (I->op == AGX_OPCODE_MATMAD16_AGX3) {
+               ++products;
+            }
+         }
+         EXPECT_EQ(loads, 8 * steps);
+         EXPECT_EQ(products, 4 * steps);
+         ralloc_free(s.mem);
+      }
    }
 }
 
