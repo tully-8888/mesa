@@ -1462,6 +1462,96 @@ cmat16_builder()
 
 } /* namespace */
 
+/* A subgroup owns two A rows of tiles and two B columns. Only pair
+ * workgroups when one dimension advances B by exactly two tile widths.
+ */
+TEST(AGX3Cmat, PairAdjacentInt8Columns)
+{
+   glsl_type_singleton_init_or_ref();
+   for (unsigned variant = 0; variant < 6; ++variant) {
+      SCOPED_TRACE(variant);
+      nir_builder b = cmat16_builder();
+      nir_def *id = nir_load_workgroup_id(&b);
+      /* Normal and reversed axes, non-adjacent tiles, column-major B,
+       * robust SSBOs, and a short K loop, respectively. */
+      nir_def *m = nir_imul_imm(&b, nir_channel(&b, id, variant == 1), 32);
+      nir_def *n = nir_imul_imm(&b, nir_channel(&b, id, variant != 1),
+                                variant == 2 ? 64 : 32);
+      const unsigned size = variant == 5 ? 1024 : 4096;
+      nir_def *stride = nir_imm_int(&b, size);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *a[2], *rhs[2], *c[4];
+      for (unsigned i = 0; i < 2; ++i) {
+         a[i] = cmat16_var(&b, GLSL_TYPE_INT8, GLSL_CMAT_USE_A);
+         rhs[i] = cmat16_var(&b, GLSL_TYPE_INT8, GLSL_CMAT_USE_B);
+      }
+      for (auto &acc : c) {
+         acc = cmat16_var(&b, GLSL_TYPE_INT, GLSL_CMAT_USE_ACCUMULATOR);
+         nir_cmat_construct(&b, acc, zero);
+      }
+      auto ptr = [&](unsigned slot, nir_def *index) {
+         auto type =
+            glsl_scalar_type(slot == 2 ? GLSL_TYPE_INT : GLSL_TYPE_INT8);
+         unsigned bytes = slot == 2 ? 4 : 1;
+         auto array = glsl_array_type(type, 0, bytes);
+         auto base = nir_imm_ivec4(&b, slot << 23, 0, 1 << 22, 0);
+         auto cast = nir_build_deref_cast_with_alignment(
+            &b, base, nir_var_mem_ssbo, array, 0, 4, 0);
+         return &nir_build_deref_array(&b, cast, index)->def;
+      };
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&phi->instr, &phi->def, 1, 32);
+      nir_phi_instr_add_src(phi, nir_start_block(b.impl), zero);
+      nir_def *k = &phi->def;
+      nir_break_if(&b, nir_uge(&b, k, stride));
+      nir_def *row = nir_imul(&b, m, stride);
+      for (unsigned i = 0; i < 2; ++i) {
+         auto ai = nir_iadd_imm(&b, nir_iadd(&b, row, k), i * 16 * size);
+         auto bi =
+            nir_iadd_imm(&b, nir_iadd(&b, nir_imul(&b, k, stride), n), i * 16);
+         nir_cmat_load(&b, a[i], ptr(0, ai), stride,
+                       GLSL_MATRIX_LAYOUT_ROW_MAJOR, ACCESS_NON_WRITEABLE);
+         nir_cmat_load(&b, rhs[i], ptr(1, bi), stride,
+                       variant == 3 ? GLSL_MATRIX_LAYOUT_COLUMN_MAJOR
+                                    : GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+                       ACCESS_NON_WRITEABLE);
+      }
+      for (unsigned i = 0; i < 4; ++i)
+         nir_cmat_muladd(&b, c[i], a[i % 2], rhs[i / 2], c[i],
+                         .cmat_signed_mask = (nir_cmat_signed)0xf);
+      nir_def *step = nir_iadd_imm(&b, k, 16);
+      nir_phi_instr_add_src(phi, nir_loop_last_block(loop), step);
+      nir_pop_loop(&b, loop);
+      b.cursor = nir_after_phis(nir_loop_first_block(loop));
+      nir_builder_instr_insert(&b, &phi->instr);
+      b.cursor = nir_after_cf_node(&loop->cf_node);
+      for (unsigned i = 0; i < 4; ++i) {
+         auto out = nir_iadd(&b, nir_imul(&b, m, stride), n);
+         auto offset =
+            nir_iadd_imm(&b, out, (i % 2) * 16 * size + (i / 2) * 16);
+         nir_cmat_store(&b, ptr(2, offset), c[i], stride,
+                        GLSL_MATRIX_LAYOUT_ROW_MAJOR, ACCESS_NON_READABLE);
+      }
+      nir_validate_shader(b.shader, "before pairing");
+      ASSERT_TRUE(
+         agx_nir_lower_cmat(b.shader, true, false, true, variant == 4));
+      nir_validate_shader(b.shader, "paired workgroups");
+      unsigned products = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_cmat_muladd_agx)
+               products++;
+         }
+      }
+      EXPECT_EQ(products, variant < 2 ? 8u : 4u);
+      ralloc_free(b.shader);
+   }
+   glsl_type_singleton_decref();
+}
+
 /* The INT8 operands of a 16x16 GEMM are loaded as the 32-bit words the
  * instruction takes, with no byte moved, in both layouts of B. */
 TEST(AGX3Cmat, Int8Gemm16OperandsAreLoadedWords)
