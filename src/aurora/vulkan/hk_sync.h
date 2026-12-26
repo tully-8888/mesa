@@ -828,6 +828,20 @@ struct hk_sync_stream {
     * before it. */
    struct hk_cs *prev_mem;
 
+   /* The last render that precedes this compute stream in the list, NULL if
+    * there is none. Known if render_before_cmd is the recording, which a copy
+    * of the stream in another list is not, and render_before_gen is its
+    * sync_render_gen. */
+   struct hk_cs *render_before;
+   const struct hk_cmd_buffer *render_before_cmd;
+   uint32_t render_before_gen;
+
+   /* Valid from hk_sync_merge_begin() to hk_sync_merge_end(): the compute
+    * stream this one was merged into, and one more than the highest seq of a
+    * render that waits on this one (0 if none does). */
+   struct hk_cs *merged_into;
+   uint64_t render_waiter_end;
+
    /* Position in the finalized recording's stream list, for simultaneous use. */
    uint32_t submit_slot;
 
@@ -1938,6 +1952,15 @@ void hk_sync_note_pass_pre_gfx_wait(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
 void hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                    struct hk_cs *from);
+/* Merge many compute streams of a finished recording in one pass over its
+ * list. In between, hk_sync_merge() only notes where a stream went, and every
+ * stream has to pass hk_sync_merge_visit() before it is merged or merged
+ * into. The caller takes the merged streams off the list but keeps them alive
+ * until hk_sync_merge_end() has moved the remaining references. If a stream may
+ * refer to a later one, each hk_sync_merge() searches the list as usual. */
+void hk_sync_merge_begin(struct hk_cmd_buffer *cmd);
+void hk_sync_merge_visit(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_merge_end(struct hk_cmd_buffer *cmd);
 void hk_sync_replace_tail_vdms(struct hk_cmd_buffer *cmd,
                                struct hk_cs *const *old_vdms,
                                unsigned old_count,

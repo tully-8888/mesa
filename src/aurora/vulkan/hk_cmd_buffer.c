@@ -2064,6 +2064,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    memset(&cmd->tiled_upload_pending, 0, sizeof(cmd->tiled_upload_pending));
 
    cmd->uploader.main.current_bo = NULL;
+   cmd->uploader.main.linked_bo = NULL;
    cmd->uploader.main.map = NULL;
    cmd->uploader.main.base = 0;
    cmd->uploader.main.offset = 0;
@@ -2747,53 +2748,57 @@ hk_pool_usc_upload(struct hk_cmd_buffer *cmd, const void *data, uint32_t size,
    return T.gpu;
 }
 
+static inline bool
+hk_cmd_bo_holds(const struct hk_cmd_bo *bo, const void *ptr, uint64_t gpu)
+{
+   return ptr ? (uintptr_t)ptr - (uintptr_t)bo->map < bo->size
+              : gpu - bo->addr < bo->size;
+}
+
+/* Mark the stream BO that holds ptr, or gpu if ptr is NULL. Links mostly
+ * follow the order the BOs were allocated in, so the search starts at the BO
+ * the last one found and wraps around: linking the streams of a long recording
+ * one after the other does not walk the whole list each time. */
+static void
+hk_cmd_buffer_mark_stream_linked(struct hk_cmd_buffer *cmd, const void *ptr,
+                                 uint64_t gpu)
+{
+   struct hk_uploader *const main = &cmd->uploader.main;
+   if ((!ptr && !gpu) || !main->bos.next)
+      return;
+
+   struct hk_cmd_bo *bo = main->current_bo;
+   if (!bo || !hk_cmd_bo_holds(bo, ptr, gpu)) {
+      struct list_head *const start =
+         main->linked_bo ? &main->linked_bo->link : &main->bos;
+      struct list_head *n = start;
+      bo = NULL;
+      do {
+         if (n != &main->bos) {
+            struct hk_cmd_bo *it = list_entry(n, struct hk_cmd_bo, link);
+            if (hk_cmd_bo_holds(it, ptr, gpu)) {
+               bo = main->linked_bo = it;
+               break;
+            }
+         }
+         n = n->next;
+      } while (n != start);
+   }
+   if (bo && bo->stream_only)
+      bo->stream_linked = true;
+}
+
 static void
 hk_cmd_buffer_mark_stream_linked_cpu(struct hk_cmd_buffer *cmd, const void *ptr)
 {
-   if (!ptr || !cmd->uploader.main.bos.next)
-      return;
-   const uintptr_t p = (uintptr_t)ptr;
-   struct hk_cmd_bo *cur = cmd->uploader.main.current_bo;
-   if (cur) {
-      const uintptr_t base = (uintptr_t)cur->map;
-      if (cur->size <= UINTPTR_MAX - base && p >= base && p < base + cur->size) {
-         if (cur->stream_only)
-            cur->stream_linked = true;
-         return;
-      }
-   }
-   list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.main.bos, link) {
-      if (!bo->stream_only || bo->stream_linked)
-         continue;
-      const uintptr_t base = (uintptr_t)bo->map;
-      if (bo->size <= UINTPTR_MAX - base && p >= base && p < base + bo->size) {
-         bo->stream_linked = true;
-         return;
-      }
-   }
+   if (ptr)
+      hk_cmd_buffer_mark_stream_linked(cmd, ptr, 0);
 }
 
 void
 hk_cmd_buffer_mark_stream_linked_gpu(struct hk_cmd_buffer *cmd, uint64_t gpu)
 {
-   if (!gpu || !cmd->uploader.main.bos.next)
-      return;
-   struct hk_cmd_bo *cur = cmd->uploader.main.current_bo;
-   if (cur && cur->size <= UINT64_MAX - cur->addr && gpu >= cur->addr &&
-       gpu < cur->addr + cur->size) {
-      if (cur->stream_only)
-         cur->stream_linked = true;
-      return;
-   }
-   list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.main.bos, link) {
-      if (!bo->stream_only || bo->stream_linked)
-         continue;
-      if (bo->size <= UINT64_MAX - bo->addr && gpu >= bo->addr &&
-          gpu < bo->addr + bo->size) {
-         bo->stream_linked = true;
-         return;
-      }
-   }
+   hk_cmd_buffer_mark_stream_linked(cmd, NULL, gpu);
 }
 
 static void *
@@ -3008,10 +3013,11 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
  * is no reason to submit two CDM streams back-to-back in the same command
  * buffer. However, it is challenging to avoid constructing such sequences due
  * to the gymnastics required to reorder compute around graphics. Merging at
- * EndCommandBuffer is cheap O(# of control streams) and lets us get away with
- * the sloppiness. On M5 a stream that waits for a render the one before it
- * does not wait for stays separate (hk_sync_merge_delays()): merged, the
- * earlier work would wait for that render too.
+ * EndCommandBuffer is cheap O(# of control streams), see
+ * hk_sync_merge_begin(), and lets us get away with the sloppiness. On M5 a
+ * stream that waits for a render the one before it does not wait for stays
+ * separate (hk_sync_merge_delays()): merged, the earlier work would wait for
+ * that render too.
  */
 void
 hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
@@ -3021,8 +3027,15 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
    const uint32_t m5_window = hk_m5_rt_window_threads(&dev->m5_rt);
    const uint32_t att_limit = hk_compute_attachment_limit(dev);
    struct hk_cs *last = NULL;
+   struct list_head merged;
+   list_inithead(&merged);
 
    list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM &&
+          !cmd->sync_merging)
+         hk_sync_merge_begin(cmd);
+      hk_sync_merge_visit(cmd, cs);
+
       /* G18G CDM streams merge inline up to HK_AGX3D_BATCH_LAUNCHES while
        * combining g18_compute_resources in hk_cs_merge_cdm(). G18G has no
        * grounded CDM stream link, so skip any merge that would need one. */
@@ -3105,10 +3118,16 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          last->cdm_barrier_split |= cs->cdm_barrier_split;
          list_del(&cs->node);
-         hk_cs_recycle_for_cmd(cmd, cs);
+         list_addtail(&cs->node, &merged);
       } else {
          last = cs;
       }
+   }
+
+   hk_sync_merge_end(cmd);
+   list_for_each_entry_safe(struct hk_cs, cs, &merged, node) {
+      list_del(&cs->node);
+      hk_cs_recycle_for_cmd(cmd, cs);
    }
 }
 
@@ -18248,6 +18267,7 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
             cmd->sync = saved_sync;
             cmd->sync.next_seq = cur_next_seq;
             cmd->sync.epoch++;
+            cmd->sync_render_gen++;
             cmd->sync_pass_records.size = saved_pass_records_size;
          } else {
             for (unsigned k = b; k-- > 0;)

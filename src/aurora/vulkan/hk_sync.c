@@ -260,6 +260,9 @@ hk_sync_reset(struct hk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->sync_pass_records);
    cmd->sync_pass_records_monotonic = true;
    cmd->sync_pass_has_cdm = false;
+   cmd->sync_pass_has_vdm = false;
+   cmd->sync_pass_has_partial = false;
+   cmd->sync_refs_later = false;
 }
 
 #define TILE_BUCKETS 256
@@ -585,6 +588,8 @@ sync_pass_record_append(struct hk_cmd_buffer *cmd,
    if (cmd->sync_pass_records.size == 0) {
       cmd->sync_pass_records_monotonic = true;
       cmd->sync_pass_has_cdm = false;
+      cmd->sync_pass_has_vdm = false;
+      cmd->sync_pass_has_partial = false;
    } else if (cmd->sync_pass_records_monotonic && last) {
       util_dynarray_foreach_reverse(&cmd->sync_pass_records,
                                     struct hk_sync_pass_record, prev) {
@@ -597,6 +602,9 @@ sync_pass_record_append(struct hk_cmd_buffer *cmd,
    }
    if (last && last->type == HK_CS_CDM)
       cmd->sync_pass_has_cdm = true;
+   else if (last)
+      cmd->sync_pass_has_vdm = true;
+   cmd->sync_pass_has_partial |= fp->partial;
    const struct hk_sync_pass_record rec = {
       .fp = *fp,
       .first = first,
@@ -660,13 +668,24 @@ hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd)
       }
    }
    const bool monotonic = cmd->sync_pass_records_monotonic;
-   const bool has_cdm = cmd->sync_pass_has_cdm;
+   const bool has_sq[HK_SYNC_NUM_SQ] = {
+      [HK_SYNC_VDM] = cmd->sync_pass_has_vdm,
+      [HK_SYNC_CDM] = cmd->sync_pass_has_cdm,
+   };
+   const bool any_partial = pass_any_partial || cmd->sync_pass_has_partial;
    util_dynarray_foreach_reverse(&cmd->sync_pass_records,
                                  struct hk_sync_pass_record, rec) {
-      if (monotonic && wait[HK_SYNC_VDM] &&
-          (!has_cdm || wait[HK_SYNC_CDM]) &&
-          (!check_att || att_wait))
-         break;
+      /* Earlier records add nothing to a subqueue once a stream of it is
+       * waited for whole, or once a fragment wait covers every earlier record
+       * because no footprint is partial. */
+      if (monotonic && (!check_att || att_wait)) {
+         bool done = true;
+         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+            done &= !has_sq[sq] || wait[sq] ||
+                    (frag_ok[sq] && frag[sq] && !any_partial);
+         if (done)
+            break;
+      }
       if (!rec->last)
          continue;
       const unsigned sq = hk_sync_sq(rec->last);
@@ -756,31 +775,11 @@ pass_footprints_commit(struct hk_cmd_buffer *cmd)
    st->pass_tile_first = st->pass_tile_last = NULL;
 }
 
+/* The waits of the open pass instance move to the stream that replaces from. */
 static void
-records_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
-                       struct hk_cs *to, bool drop_singleton)
+waits_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
+                     struct hk_cs *to)
 {
-   bool replaced_last = false;
-   util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record,
-                         rec) {
-      if (drop_singleton && rec->first == from && rec->last == from) {
-         rec->first = rec->last = NULL;
-         continue;
-      }
-      if (rec->first == from)
-         rec->first = to;
-      if (rec->last == from) {
-         rec->last = to;
-         replaced_last = true;
-      }
-   }
-   if (replaced_last) {
-      if (to && to->type == HK_CS_CDM)
-         cmd->sync_pass_has_cdm = true;
-      if (!to || to->sync.seq != from->sync.seq ||
-          to->sync.pre_seq != from->sync.pre_seq)
-         cmd->sync_pass_records_monotonic = false;
-   }
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       if (cmd->sync.pass_tile_wait[sq] == from)
          cmd->sync.pass_tile_wait[sq] = to;
@@ -819,6 +818,40 @@ records_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
       cmd->sync.pass_tile_last = to;
    if (cmd->sync.suspended_last == from)
       cmd->sync.suspended_last = to;
+}
+
+static void
+records_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
+                       struct hk_cs *to, bool drop_singleton)
+{
+   bool replaced_last = false;
+   const bool monotonic = cmd->sync_pass_records_monotonic;
+   util_dynarray_foreach_reverse(&cmd->sync_pass_records,
+                                 struct hk_sync_pass_record, rec) {
+      /* This and every earlier instance ended before the stream. */
+      if (monotonic && rec->last && hk_sync_before(rec->last, from))
+         break;
+      if (drop_singleton && rec->first == from && rec->last == from) {
+         rec->first = rec->last = NULL;
+         continue;
+      }
+      if (rec->first == from)
+         rec->first = to;
+      if (rec->last == from) {
+         rec->last = to;
+         replaced_last = true;
+      }
+   }
+   if (replaced_last) {
+      if (to && to->type == HK_CS_CDM)
+         cmd->sync_pass_has_cdm = true;
+      else if (to)
+         cmd->sync_pass_has_vdm = true;
+      if (!to || to->sync.seq != from->sync.seq ||
+          to->sync.pre_seq != from->sync.pre_seq)
+         cmd->sync_pass_records_monotonic = false;
+   }
+   waits_replace_stream(cmd, from, to);
 }
 
 /*
@@ -5161,6 +5194,33 @@ stream_wait(struct hk_cs *cs, const struct hk_sync_dep dep[HK_SYNC_NUM_SQ],
    }
 }
 
+/* A stream refers to streams placed before it. Note the exceptions, such as a
+ * pre-graphics stream created after others of the same pass
+ * (hk_cmd_buffer::sync_refs_later). */
+static void
+note_ref(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+         const struct hk_cs *ref)
+{
+   if (ref && !hk_sync_before(ref, cs))
+      cmd->sync_refs_later = true;
+}
+
+/* The same for a stream that moved in the list or took over references. */
+static void
+note_refs(struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
+{
+   const struct hk_sync_stream *s = &cs->sync;
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      note_ref(cmd, cs, s->dep[sq].cut);
+      note_ref(cmd, cs, s->dep_ta[sq].cut);
+      note_ref(cmd, cs, s->skip_fallback[sq]);
+   }
+   note_ref(cmd, cs, s->prev_mem);
+   note_ref(cmd, cs, s->ta_cdm_covered);
+   note_ref(cmd, cs, s->frag_cdm_covered);
+   note_ref(cmd, cs, s->att_barrier_fallback);
+}
+
 /* Raise a stream's dependencies. */
 static void
 hk_sync_stream_wait(struct hk_cs *cs,
@@ -6178,6 +6238,7 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    cs->sync.prev_mem =
       st->last[util_logbase2(HK_SYNC_GFX_MEM)][hk_sync_sq(cs)];
+   note_ref(cmd, cs, cs->sync.prev_mem);
 
    /* The recorded requirement for this kind of work. A render's vertex half
     * needs only the part whose destination is not fragment-only. */
@@ -6299,8 +6360,10 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          }
          if (st->in_pass && st->att_barrier_vdm &&
              (!st->pass_att_wait ||
-              st->att_barrier_vdm->sync.seq > st->pass_att_wait->sync.seq))
+              st->att_barrier_vdm->sync.seq > st->pass_att_wait->sync.seq)) {
             cs->sync.att_barrier_fallback = st->att_barrier_vdm;
+            note_ref(cmd, cs, cs->sync.att_barrier_fallback);
+         }
       }
    } else if (heap_reset_only) {
       /* A pure ring-heap-slot reset depends only on the render using its slot
@@ -6798,6 +6861,26 @@ cdm_raise_delays_work(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
    return false;
 }
 
+/* Whether a render waits specifically on the compute stream cs, counting only
+ * renders recorded after the stream `after` unless that is NULL. */
+static bool
+render_after_waits_on(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                      const struct hk_cs *after)
+{
+   if (cmd->sync_merging)
+      return cs->sync.render_waiter_end >
+             (after ? (uint64_t)after->sync.seq + 1 : 0);
+
+   list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+      if (it->type != HK_CS_VDM || (after && it->sync.seq <= after->sync.seq))
+         continue;
+      if (it->sync.dep[HK_SYNC_CDM].cut == cs ||
+          it->sync.dep_ta[HK_SYNC_CDM].cut == cs)
+         return true;
+   }
+   return false;
+}
+
 /* Whether a render stream or pending graphics requirement waits specifically
  * on cs: appending or merging independent post-barrier compute work into cs
  * would force that graphics work to wait on the later compute too.
@@ -6813,13 +6896,8 @@ cdm_waited_by_render(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
    if (!cs->stats.cmds || !cdm_overlap_split_enabled(cmd))
       return false;
 
-   list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
-      if (it->type != HK_CS_VDM)
-         continue;
-      if (it->sync.dep[HK_SYNC_CDM].cut == cs ||
-          it->sync.dep_ta[HK_SYNC_CDM].cut == cs)
-         return true;
-   }
+   if (render_after_waits_on(cmd, cs, NULL))
+      return true;
 
    if (next_waits_on_cs)
       return false;
@@ -6873,16 +6951,7 @@ hk_sync_merge_delays(struct hk_cmd_buffer *cmd, const struct hk_cs *into,
     * merging `from` into `into` would make that render wait for `from` too,
     * serializing independent compute work such as an AS build ahead of a
     * G-buffer pass. */
-   if (from->stats.cmds) {
-      list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
-         if (it->type != HK_CS_VDM || it->sync.seq <= from->sync.seq)
-            continue;
-         if (it->sync.dep[HK_SYNC_CDM].cut == into ||
-             it->sync.dep_ta[HK_SYNC_CDM].cut == into)
-            return true;
-      }
-   }
-   return false;
+   return from->stats.cmds && render_after_waits_on(cmd, into, from);
 }
 
 void
@@ -7350,10 +7419,60 @@ hk_sync_note_as_build_end(struct hk_cmd_buffer *cmd)
    cmd->sync.as_build_end_cmds = cs ? cs->stats.cmds : 0;
 }
 
+static bool
+render_before_known(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
+{
+   return cs->type == HK_CS_CDM && cs->sync.render_before_cmd == cmd &&
+          cs->sync.render_before_gen == cmd->sync_render_gen;
+}
+
+/* The last render that precedes a position in the list. A recording whose
+ * renders become dispatches asks for each of them, with ever more compute
+ * streams in between, so the stream in front remembers it. */
+static struct hk_cs *
+last_render_before(struct hk_cmd_buffer *cmd, const struct list_head *pos)
+{
+   struct hk_cs *render = NULL;
+   for (struct list_head *n = pos->prev; n != &cmd->control_streams;
+        n = n->prev) {
+      struct hk_cs *it = list_entry(n, struct hk_cs, node);
+      if (it->type == HK_CS_VDM) {
+         render = it;
+         break;
+      }
+      if (render_before_known(cmd, it)) {
+         render = it->sync.render_before;
+         break;
+      }
+   }
+#ifndef NDEBUG
+   for (struct list_head *n = pos->prev;; n = n->prev) {
+      if (n == &cmd->control_streams) {
+         assert(!render);
+         break;
+      }
+      if (list_entry(n, struct hk_cs, node)->type == HK_CS_VDM) {
+         assert(render == list_entry(n, struct hk_cs, node));
+         break;
+      }
+   }
+#endif
+   if (pos->prev != &cmd->control_streams) {
+      struct hk_cs *it = list_entry(pos->prev, struct hk_cs, node);
+      it->sync.render_before = render;
+      it->sync.render_before_cmd = cmd;
+      it->sync.render_before_gen = cmd->sync_render_gen;
+   }
+   return render;
+}
+
 /* The stream on the same subqueue that precedes cs in the list. */
 static struct hk_cs *
 previous_on_sq(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
+   if (cs->type == HK_CS_VDM)
+      return last_render_before(cmd, &cs->node);
+
    for (struct list_head *n = cs->node.prev; n != &cmd->control_streams;
         n = n->prev) {
       struct hk_cs *it = list_entry(n, struct hk_cs, node);
@@ -7455,6 +7574,48 @@ hk_sync_note_pass_pre_gfx_wait(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    st->pass_pre_gfx_wait = hk_sync_later(st->pass_pre_gfx_wait, cs);
 }
 
+#ifndef NDEBUG
+/* Whether removing cs has to change what the stream refers to. */
+static bool
+stream_refers_to(const struct hk_cs *it, const struct hk_cs *cs)
+{
+   const struct hk_sync_stream *s = &it->sync;
+   const unsigned sq = hk_sync_sq(cs);
+   if (s->dep[sq].cut == cs || s->dep_ta[sq].cut == cs || s->prev_mem == cs ||
+       s->skip_fallback[sq] == cs)
+      return true;
+   if (sq == HK_SYNC_CDM)
+      return s->ta_cdm_covered == cs || s->frag_cdm_covered == cs;
+   return s->render_before == cs || s->att_barrier_fallback == cs ||
+          s->frag_vdm_mem_covered == cs || s->usc_inval_anchor == cs;
+}
+#endif
+
+/* The list position of the first stream that may refer to cs, or that takes
+ * over what cs waited for: cs itself, or the first of the pre-graphics streams
+ * in front of it. What was recorded before them waits for nothing on behalf of
+ * cs. */
+static struct list_head *
+first_referrer(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (cmd->sync_refs_later)
+      return cmd->control_streams.next;
+
+   struct list_head *first = &cs->node;
+   while (first->prev != &cmd->control_streams) {
+      const struct hk_cs *it = list_entry(first->prev, struct hk_cs, node);
+      if (!it->sync.pre_seq || it->sync.seq + 1 != cs->sync.seq)
+         break;
+      first = first->prev;
+   }
+#ifndef NDEBUG
+   for (struct list_head *n = first->prev; n != &cmd->control_streams;
+        n = n->prev)
+      assert(!stream_refers_to(list_entry(n, struct hk_cs, node), cs));
+#endif
+   return first;
+}
+
 void
 hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -7521,12 +7682,13 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       cdm_ro_img_barriers_replace_stream(st, cs, prev);
    if (st->last_non_exact_gfx_vdm == cs) {
       struct hk_cs *rebuilt = NULL;
-      list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
-         if (it == cs || it->type != HK_CS_VDM)
-            continue;
-         if ((it->sync.kind & HK_SYNC_GFX) &&
-             ((it->sync.kind & HK_SYNC_GFX_MEM) || !it->sync.att_exact))
-            rebuilt = hk_sync_later(rebuilt, it);
+      for (struct hk_cs *it = last_render_before(cmd, &cmd->control_streams);
+           it; it = last_render_before(cmd, &it->node)) {
+         if (it != cs && (it->sync.kind & HK_SYNC_GFX) &&
+             ((it->sync.kind & HK_SYNC_GFX_MEM) || !it->sync.att_exact)) {
+            rebuilt = it;
+            break;
+         }
       }
       st->last_non_exact_gfx_vdm = rebuilt;
    }
@@ -7541,7 +7703,9 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
    records_replace_stream(cmd, cs, prev, true);
 
-   list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+   struct list_head *const first = first_referrer(cmd, cs);
+   list_for_each_entry_from(struct hk_cs, it, first, &cmd->control_streams,
+                            node) {
       if (it != cs) {
          dep_forget_stream(it->sync.dep, sq, cs, prev);
          dep_forget_stream(it->sync.dep_ta, sq, cs, prev);
@@ -7552,6 +7716,7 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          replace_pointer(&it->sync.ta_cdm_covered, cs, prev);
          replace_pointer(&it->sync.frag_cdm_covered, cs, prev);
       } else {
+         replace_pointer(&it->sync.render_before, cs, prev);
          replace_pointer(&it->sync.att_barrier_fallback, cs, prev);
          replace_pointer(&it->sync.frag_vdm_mem_covered, cs,
                          cs->sync.prev_mem);
@@ -7574,8 +7739,9 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    /* A pre-graphics or continuation stream that was waiting on nothing but
     * the removed stream inherits the removed stream's own requirement. */
-   if (prev == NULL) {
-      list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+   if (prev == NULL && cs->sync.dep[sq].prior) {
+      list_for_each_entry_from(struct hk_cs, it, first, &cmd->control_streams,
+                               node) {
          if (it != cs) {
             hk_sync_dep_merge_prior(&it->sync.dep[sq], cs->sync.dep[sq].prior,
                                     cs->sync.dep[sq].rpack_vdm_img_bloom);
@@ -7753,6 +7919,7 @@ hk_sync_replace_render_ex(struct hk_cmd_buffer *cmd, struct hk_cs *from,
       dep_max(&tile[HK_SYNC_CDM], &cdm_def);
    }
    hk_sync_stream_wait(first, tile);
+   note_refs(cmd, first);
 }
 
 static bool
@@ -7940,6 +8107,7 @@ hk_sync_replace_render_into_cs_ex(struct hk_cmd_buffer *cmd,
    hk_sync_pass_footprints_done(cmd);
    cs->sync.kind |= stream_kinds;
    note_last(cmd, cs);
+   note_refs(cmd, cs);
 }
 
 void
@@ -7997,6 +8165,93 @@ hk_sync_apply_dep(struct hk_cmd_buffer *cmd, struct hk_cs *into,
 {
    cmd->sync.epoch++;
    hk_sync_stream_wait(into, dep);
+   note_refs(cmd, into);
+}
+
+void
+hk_sync_merge_begin(struct hk_cmd_buffer *cmd)
+{
+   assert(!cmd->sync_merging);
+   /* The pass over the list has to merge what a stream refers to before it
+    * comes to the stream. */
+   if (cmd->sync_refs_later)
+      return;
+
+   cmd->sync_merging = true;
+   list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+      it->sync.merged_into = NULL;
+      it->sync.render_waiter_end = 0;
+   }
+   list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+      if (it->type != HK_CS_VDM)
+         continue;
+      const uint64_t end = (uint64_t)it->sync.seq + 1;
+      struct hk_cs *const cuts[] = {it->sync.dep[HK_SYNC_CDM].cut,
+                                    it->sync.dep_ta[HK_SYNC_CDM].cut};
+      for (unsigned i = 0; i < ARRAY_SIZE(cuts); ++i) {
+         if (cuts[i])
+            cuts[i]->sync.render_waiter_end =
+               MAX2(cuts[i]->sync.render_waiter_end, end);
+      }
+   }
+}
+
+static void
+follow_merge(struct hk_cs **slot)
+{
+   /* A stream that others went into does not go into another one itself. */
+   if (*slot && (*slot)->sync.merged_into) {
+      *slot = (*slot)->sync.merged_into;
+      assert(!(*slot)->sync.merged_into);
+   }
+}
+
+void
+hk_sync_merge_visit(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (!cmd->sync_merging)
+      return;
+
+   follow_merge(&cs->sync.dep[HK_SYNC_CDM].cut);
+   follow_merge(&cs->sync.dep_ta[HK_SYNC_CDM].cut);
+   if (cs->type == HK_CS_CDM)
+      follow_merge(&cs->sync.prev_mem);
+   follow_merge(&cs->sync.skip_fallback[HK_SYNC_CDM]);
+   follow_merge(&cs->sync.ta_cdm_covered);
+   follow_merge(&cs->sync.frag_cdm_covered);
+}
+
+void
+hk_sync_merge_end(struct hk_cmd_buffer *cmd)
+{
+   if (!cmd->sync_merging)
+      return;
+
+   cmd->sync_merging = false;
+#ifndef NDEBUG
+   list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+      const struct hk_sync_stream *s = &it->sync;
+      const struct hk_cs *const refs[] = {
+         s->dep[HK_SYNC_CDM].cut,
+         s->dep_ta[HK_SYNC_CDM].cut,
+         s->skip_fallback[HK_SYNC_CDM],
+         s->ta_cdm_covered,
+         s->frag_cdm_covered,
+         it->type == HK_CS_CDM ? s->prev_mem : NULL,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(refs); ++i)
+         assert(!refs[i] || !refs[i]->sync.merged_into);
+   }
+#endif
+
+   util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record,
+                         rec) {
+      follow_merge(&rec->first);
+      if (rec->last && rec->last->sync.merged_into) {
+         follow_merge(&rec->last);
+         cmd->sync_pass_records_monotonic = false;
+      }
+   }
 }
 
 void
@@ -8009,6 +8264,8 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    if (st->lead_ts_vdm == into || st->lead_ts_vdm == from)
       hk_sync_resolve_lead_ts(cmd, false);
    st->epoch++;
+   if (from->type == HK_CS_VDM)
+      cmd->sync_render_gen++;
 
    /* A cut at the destination covers its entire earlier subqueue prefix.
     * The destination itself is now ordered by the merged command stream,
@@ -8139,9 +8396,18 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    }
    for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
       replace_pointer(&st->last_heap_slot[hs][sq], from, into);
-   records_replace_stream(cmd, from, into, false);
    xfer_replace_stream(st, from, into);
 
+   if (cmd->sync_merging) {
+      assert(from->type == HK_CS_CDM && !into->sync.merged_into);
+      waits_replace_stream(cmd, from, into);
+      from->sync.merged_into = into;
+      into->sync.render_waiter_end =
+         MAX2(into->sync.render_waiter_end, from->sync.render_waiter_end);
+      return;
+   }
+
+   records_replace_stream(cmd, from, into, false);
    list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
       if (it != into && it != from) {
          replace_pointer(&it->sync.dep[sq].cut, from, into);
@@ -8158,6 +8424,7 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
          }
       }
    }
+   note_refs(cmd, into);
 }
 
 static bool
@@ -8208,6 +8475,7 @@ hk_sync_replace_vdm_run(struct hk_cmd_buffer *cmd,
    struct hk_cs *last_new = new_vdms[new_count - 1];
 
    st->epoch++;
+   cmd->sync_render_gen++;
 
    struct hk_sync_dep merged_dep[HK_SYNC_NUM_SQ] = {0};
    struct hk_sync_dep merged_ta[HK_SYNC_NUM_SQ] = {0};
@@ -8300,6 +8568,7 @@ hk_sync_replace_vdm_run(struct hk_cmd_buffer *cmd,
 
       if (in_place && (!n->sync.att_exact || (n->sync.kind & HK_SYNC_GFX_MEM)))
          note_non_exact_gfx_vdm(cmd, n);
+      note_refs(cmd, n);
    }
 
    if (in_place) {
@@ -8549,6 +8818,7 @@ hk_sync_hoist_vdm_before(struct hk_cmd_buffer *cmd, struct hk_cs *a,
    /* Move hoisted[0..count-1] in order immediately before `a`, preserving
     * strictly monotonic sync.seq within the [a .. hoisted[count-1]] span
     * without disturbing any stream outside [a .. c]. */
+   cmd->sync_render_gen++;
    for (unsigned i = 0; i < count; ++i) {
       struct hk_cs *b = hoisted[i];
       list_del(&b->node);
@@ -8600,6 +8870,7 @@ hk_sync_hoist_vdm_before(struct hk_cmd_buffer *cmd, struct hk_cs *a,
       for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
          replace_pointer(&st->last_heap_slot[hs][HK_SYNC_VDM], b, a);
       xfer_replace_stream(st, b, a);
+      note_refs(cmd, b);
    }
 
    cmd->sync_pass_records_monotonic = false;
@@ -8657,6 +8928,7 @@ hk_sync_hoist_cdm_before_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cs,
    const uint32_t vdm_old_seq = vdm_cs->sync.seq;
    list_del(&cdm_cs->node);
    list_addtail(&cdm_cs->node, &vdm_cs->node);
+   cmd->sync_render_gen++;
    cdm_cs->sync.seq = vdm_old_seq;
    st->next_seq = MAX2(st->next_seq + 1, vdm_old_seq + 2);
    vdm_cs->sync.seq = st->next_seq;
@@ -8668,6 +8940,7 @@ hk_sync_hoist_cdm_before_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cs,
    vdm_cs->sync.dep_ta[HK_SYNC_CDM].cut =
       hk_sync_later(vdm_cs->sync.dep_ta[HK_SYNC_CDM].cut, cdm_cs);
    usc_inval_update_coverage(vdm_cs);
+   note_refs(cmd, cdm_cs);
 
    cmd->sync_pass_records_monotonic = false;
    st->epoch++;
@@ -13747,6 +14020,8 @@ hk_sync_build_lead_ts_detached_cb(
       }
       wrapper->sync_pass_records_monotonic = source->sync_pass_records_monotonic;
       wrapper->sync_pass_has_cdm = source->sync_pass_has_cdm;
+      wrapper->sync_pass_has_vdm = source->sync_pass_has_vdm;
+      wrapper->sync_pass_has_partial = source->sync_pass_has_partial;
    }
 
    if (count_out)

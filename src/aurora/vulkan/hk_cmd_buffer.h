@@ -5560,6 +5560,9 @@ struct hk_uploader {
 
    /* Current backing object (BO for main/usc/root/streams, allocation for vdm). */
    struct hk_cmd_bo *current_bo;
+   /* Main uploader only: the BO the last stream link was found in, where the
+    * search for the next one starts. */
+   struct hk_cmd_bo *linked_bo;
    struct hk_vdm_allocation *current_vdm;
 
    /* Current addresses */
@@ -6783,6 +6786,19 @@ struct hk_cmd_buffer {
    bool sync_pass_records_monotonic;
    /* True if any sync_pass_records entry has a CDM `last` stream. */
    bool sync_pass_has_cdm;
+   /* True if any sync_pass_records entry has a VDM `last` stream. */
+   bool sync_pass_has_vdm;
+   /* True if any sync_pass_records entry is a partial footprint. */
+   bool sync_pass_has_partial;
+   /* True once a stream may refer to one placed after it in the list, as a
+    * pre-graphics stream can to its own render. Removing or merging a stream
+    * then looks at the whole list. */
+   bool sync_refs_later;
+   /* Changes when renders move in the list or leave it other than through
+    * hk_sync_forget_stream() (hk_sync_stream::render_before). */
+   uint32_t sync_render_gen;
+   /* Between hk_sync_merge_begin() and hk_sync_merge_end(). */
+   bool sync_merging;
 
    /* struct hk_oq_end for every query this command buffer ends whose pool
     * tracks submissions (hk_query_pool::oq_submit). */

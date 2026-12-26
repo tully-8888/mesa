@@ -18163,6 +18163,320 @@ test_split_random(void)
    }
 }
 
+/* A long recording the way renders that became dispatches leave it behind:
+ * every render has streams ahead of it and is taken off the list again. It is
+ * recorded twice. Before every step the second one drops what hk_sync.c knows
+ * about its streams, so that each search looks at all of them. */
+enum { LONG_OPS = 4 * SPLIT_OPS, LONG_STREAMS = 4 * LONG_OPS };
+struct long_rec {
+   struct hk_cmd_buffer *cmd;
+   struct hk_cs *cs[LONG_STREAMS];
+   bool gone[LONG_STREAMS];
+   unsigned count, hoists;
+   bool full;
+};
+
+static void
+long_step(struct long_rec *r)
+{
+   if (!r->full)
+      return;
+   r->cmd->sync_refs_later = true;
+   if (r->cmd->sync_pass_records.size)
+      r->cmd->sync_pass_records_monotonic = false;
+   for (unsigned i = 0; i < r->count; ++i)
+      r->cs[i]->sync.render_before_cmd = NULL;
+}
+
+static struct hk_cs *
+long_add(struct long_rec *r, struct hk_cs *cs)
+{
+   assert(r->count < LONG_STREAMS);
+   cs->stats.cmds = 1;
+   r->cs[r->count++] = cs;
+   long_step(r);
+   return cs;
+}
+
+/* Streams that precede cs and its pre-graphics streams wait for nothing on its
+ * behalf. A search of the whole list makes them wait all the same. */
+static void
+long_forget(struct long_rec *r, struct hk_cs *cs, bool keep_prior)
+{
+   struct {
+      struct hk_sync_dep dep[HK_SYNC_NUM_SQ], dep_ta[HK_SYNC_NUM_SQ];
+   } saved[LONG_STREAMS];
+   for (unsigned i = 0; i < r->count; ++i) {
+      memcpy(saved[i].dep, r->cs[i]->sync.dep, sizeof(saved[i].dep));
+      memcpy(saved[i].dep_ta, r->cs[i]->sync.dep_ta, sizeof(saved[i].dep_ta));
+   }
+   hk_sync_forget_stream(r->cmd, cs);
+   list_del(&cs->node);
+   for (unsigned i = 0; i < r->count; ++i) {
+      struct hk_sync_stream *s = &r->cs[i]->sync;
+      if (r->cs[i] == cs)
+         r->gone[i] = true;
+      if (!keep_prior || s->seq + (s->pre_seq != 0) >= cs->sync.seq)
+         continue;
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+         s->dep[sq].prior = saved[i].dep[sq].prior;
+         s->dep[sq].rpack_vdm_img_bloom = saved[i].dep[sq].rpack_vdm_img_bloom;
+         s->dep_ta[sq].prior = saved[i].dep_ta[sq].prior;
+         s->dep_ta[sq].rpack_vdm_img_bloom =
+            saved[i].dep_ta[sq].rpack_vdm_img_bloom;
+      }
+   }
+   long_step(r);
+}
+
+/* Move the dispatches after the last render in front of it if none of them
+ * waits for it, as a pass that is continued does. */
+static void
+long_hoist(struct long_rec *r)
+{
+   struct hk_cs *render = NULL;
+   list_for_each_entry_rev(struct hk_cs, cs, &r->cmd->control_streams, node) {
+      if (cs->type == HK_CS_VDM) {
+         render = cs;
+         break;
+      }
+   }
+   if (!render || render->sync.pre_count)
+      return;
+   list_for_each_entry_from(struct hk_cs, cs, render->node.next,
+                            &r->cmd->control_streams, node) {
+      if (cs->sync.dep[HK_SYNC_VDM].cut == render ||
+          cs->sync.dep_ta[HK_SYNC_VDM].cut == render)
+         return;
+   }
+   while (render->node.next != &r->cmd->control_streams) {
+      hk_sync_hoist_cdm_before_vdm(
+         r->cmd, render, list_entry(render->node.next, struct hk_cs, node));
+      long_step(r);
+      r->hoists++;
+   }
+}
+
+static void
+long_op(struct long_rec *r, const struct hk_image *img,
+        const struct split_op *op, unsigned extra, bool keep_prior)
+{
+   struct hk_cmd_buffer *cmd = r->cmd;
+   long_step(r);
+   if (op->type == OP_RENDER || op->blit) {
+      if (op->blit)
+         cmd->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *cs =
+         long_add(r, exec_scope_pass(cmd, &img[op->image], NULL));
+      cmd->sync.kind_override = 0;
+      cmd->current_cs.gfx = cs;
+      for (unsigned i = 0; i < (extra & 3); ++i) {
+         cmd->current_cs.pre_gfx = NULL;
+         long_add(r, add_slot(cmd, &cmd->current_cs.pre_gfx, true));
+      }
+      if (op->writes)
+         hk_sync_note_memory_write(cmd, cs);
+      if (op->vs == VS_READS)
+         hk_sync_vertex_images_bloom(cmd, cs,
+                                     hk_image_att_bloom(&img[op->read].vk));
+      else if (op->vs == VS_READS_ANY)
+         hk_sync_vertex_images(cmd, cs);
+      else if (op->vs == VS_WRITES)
+         hk_sync_vertex_exec(cmd, cs);
+      cmd->current_cs.gfx = cmd->current_cs.pre_gfx = NULL;
+      hk_sync_end_rendering(cmd, false);
+      if (extra & 4) {
+         long_add(r, add(cmd, true));
+         /* Sometimes one that others were recorded after. */
+         for (unsigned i = r->count; (extra & 8) && i--;) {
+            if (!r->gone[i] && r->cs[i] != cs && r->cs[i]->type == HK_CS_VDM) {
+               cs = r->cs[i];
+               break;
+            }
+         }
+         long_forget(r, cs, keep_prior);
+      }
+   } else if (op->type == OP_DISPATCH) {
+      long_add(r, add(cmd, true));
+      if (extra & 4)
+         long_hoist(r);
+   } else if (op->type == OP_COPY) {
+      long_add(r, add_copy(cmd));
+   } else if (op->image < 0) {
+      stage_barrier(cmd, false, split_stages[op->src].vk,
+                    split_stages[op->dst].vk);
+   } else {
+      split_image_barrier(cmd, &img[op->image], split_stages[op->src].vk,
+                          split_stages[op->dst].vk);
+   }
+}
+
+static int
+long_index(const struct long_rec *r, const struct hk_cs *cs)
+{
+   for (unsigned i = 0; i < r->count; ++i) {
+      if (r->cs[i] == cs)
+         return r->gone[i] ? -2 : (int)i;
+   }
+   return cs ? -3 : -1;
+}
+
+static bool
+long_equal(const struct long_rec *a, const struct long_rec *b)
+{
+#define SAME(x)                                                                \
+   (long_index(a, a->x) == long_index(b, b->x) && long_index(a, a->x) >= -1)
+   bool ok = a->count == b->count;
+   for (unsigned i = 0; ok && i < a->count; ++i) {
+      ok &= a->gone[i] == b->gone[i];
+      if (a->gone[i])
+         continue;
+      const struct hk_sync_stream *sa = &a->cs[i]->sync, *sb = &b->cs[i]->sync;
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+         ok &= SAME(cs[i]->sync.dep[sq].cut) &&
+               SAME(cs[i]->sync.dep_ta[sq].cut) &&
+               SAME(cs[i]->sync.skip_fallback[sq]) &&
+               sa->dep[sq].prior == sb->dep[sq].prior &&
+               sa->dep_ta[sq].prior == sb->dep_ta[sq].prior;
+      }
+      ok &= SAME(cs[i]->sync.prev_mem) && SAME(cs[i]->sync.ta_cdm_covered) &&
+            SAME(cs[i]->sync.frag_cdm_covered) &&
+            SAME(cs[i]->sync.att_barrier_fallback) &&
+            SAME(cs[i]->sync.frag_vdm_mem_covered) &&
+            SAME(cs[i]->sync.usc_inval_anchor) &&
+            sa->usc_inval_elided == sb->usc_inval_elided;
+   }
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+      ok &= SAME(cmd->sync.last_any[sq]) &&
+            SAME(cmd->sync.pass_tile_wait[sq]) &&
+            SAME(cmd->sync.pass_tile_wait_frag[sq]);
+   ok &= SAME(cmd->sync.last_non_exact_gfx_vdm);
+
+   const struct util_dynarray *ra = &a->cmd->sync_pass_records;
+   const struct util_dynarray *rb = &b->cmd->sync_pass_records;
+   ok &= ra->size == rb->size;
+   for (unsigned i = 0;
+        ok && i < util_dynarray_num_elements(ra, struct hk_sync_pass_record);
+        ++i) {
+      const struct hk_sync_pass_record *pa =
+         util_dynarray_element(ra, struct hk_sync_pass_record, i);
+      const struct hk_sync_pass_record *pb =
+         util_dynarray_element(rb, struct hk_sync_pass_record, i);
+      ok &= long_index(a, pa->first) == long_index(b, pb->first) &&
+            long_index(a, pa->last) == long_index(b, pb->last) &&
+            long_index(a, pa->first) >= -1 && long_index(a, pa->last) >= -1;
+   }
+#undef SAME
+   return ok;
+}
+
+/* Merge what hk_cmd_buffer_merge_control_streams() may, in one pass over the
+ * list or with a search for every merge. */
+static unsigned
+long_merge(struct long_rec *r)
+{
+   unsigned merges = 0;
+   struct hk_cs *last = NULL;
+   if (!r->full)
+      hk_sync_merge_begin(r->cmd);
+   list_for_each_entry_safe(struct hk_cs, cs, &r->cmd->control_streams, node) {
+      if (!r->full)
+         hk_sync_merge_visit(r->cmd, cs);
+      if (!last || last->type != HK_CS_CDM || cs->type != HK_CS_CDM ||
+          hk_sync_merge_delays(r->cmd, last, cs)) {
+         last = cs;
+         continue;
+      }
+      hk_sync_merge(r->cmd, last, cs);
+      last->stats.cmds += cs->stats.cmds;
+      list_del(&cs->node);
+      for (unsigned i = 0; i < r->count; ++i)
+         r->gone[i] |= r->cs[i] == cs;
+      merges++;
+   }
+   if (!r->full)
+      hk_sync_merge_end(r->cmd);
+   return merges;
+}
+
+static void
+test_long_recordings(void)
+{
+   enum { PROGRAMS = 1500 };
+   static struct hk_image img[SPLIT_IMAGES];
+   split_images(img);
+   unsigned bad_record = 0, bad_merge = 0, forgets = 0, merges = 0, later = 0,
+            hoists = 0;
+   uint32_t seed = 0x51f3u;
+   for (unsigned p = 0; p < PROGRAMS; ++p) {
+      void *outer = split_begin();
+      struct hk_device *dev =
+         split_device(split_chips[p % ARRAY_SIZE(split_chips)]);
+      struct long_rec *r = test_alloc(2 * sizeof(*r));
+      r[0].cmd = split_cmd(dev);
+      r[1].cmd = split_cmd(dev);
+      r[1].full = true;
+      bool same = true;
+      for (unsigned part = 0; part < LONG_OPS / SPLIT_OPS; ++part) {
+         struct split_op ops[SPLIT_OPS];
+         const unsigned count = split_program(&seed, p % SPLIT_CLASSES, ops);
+         for (unsigned i = 0; i < count; ++i) {
+            /* Most renders have no stream ahead of them. */
+            unsigned extra = split_rand(&seed, 16);
+            if (split_rand(&seed, 4))
+               extra &= ~3;
+            long_op(&r[0], img, &ops[i], extra, false);
+            long_op(&r[1], img, &ops[i], extra, !r[0].cmd->sync_refs_later);
+            same &= long_equal(&r[0], &r[1]);
+         }
+      }
+      bad_record += !same;
+      later += r[0].cmd->sync_refs_later;
+      hoists += r[0].hoists;
+      for (unsigned i = 0; i < r[0].count; ++i)
+         forgets += r[0].gone[i];
+      const unsigned n = long_merge(&r[0]);
+      bad_merge += n != long_merge(&r[1]) || !long_equal(&r[0], &r[1]);
+      merges += n;
+      split_finish(outer);
+   }
+   printf("%u long recordings: %u streams removed, %u moved, %u merged, %u "
+          "with references to later streams, %u+%u differ\n",
+          PROGRAMS, forgets, hoists, merges, later, bad_record, bad_merge);
+   T("long recordings remove, move and merge streams",
+     forgets > PROGRAMS && hoists > PROGRAMS / 4 && merges > PROGRAMS);
+   T("bounded searches of a long recording miss no reference", !bad_record);
+   T("one pass merges streams like separate merges do", !bad_merge);
+
+   /* What the programs above do not leave behind: a render whose barrier left
+    * out a stream that is merged, and a reference to a later stream. */
+   for (unsigned refs_later = 0; refs_later < 2; ++refs_later) {
+      struct hk_cmd_buffer *cmd = split_cmd(split_device(AGX_CHIP_G17S));
+      struct hk_cs *cs[5];
+      for (unsigned i = 0; i < ARRAY_SIZE(cs); ++i) {
+         cs[i] = i == 2 ? add_pass(cmd, 0) : add(cmd, true);
+         cs[i]->stats.cmds = 1;
+      }
+      cs[2]->sync.skip_fallback[HK_SYNC_CDM] = cs[1];
+      if (refs_later) {
+         cs[0]->sync.ta_cdm_covered = cs[4];
+         cmd->sync_refs_later = true;
+      }
+      struct long_rec by_hand = {.cmd = cmd};
+      T("the streams on either side of a render merge",
+        long_merge(&by_hand) == 2);
+      T("a left out stream is followed to where it was merged",
+        cs[2]->sync.skip_fallback[HK_SYNC_CDM] == cs[0]);
+      if (!refs_later)
+         continue;
+      T("a later stream is followed to where it was merged",
+        cs[0]->sync.ta_cdm_covered == cs[3]);
+      hk_sync_forget_stream(cmd, cs[3]);
+      T("removing a stream finds an earlier one that refers to it",
+        cs[0]->sync.ta_cdm_covered != cs[3]);
+   }
+}
+
 static void
 test_split_plane_tile_hazard(void)
 {
@@ -22271,6 +22585,7 @@ main(void)
    test_split_chain_writer();
    test_split_copy_compute_chain();
    test_split_random();
+   test_long_recordings();
    test_ta_split_preserved_with_leading_chain();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
