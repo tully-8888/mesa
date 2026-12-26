@@ -1086,10 +1086,14 @@ hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
    cmd->lazy_twin_min_lod_mask |= dst->min_lod_unemulated_mask;
    if (dst->needs_tier1)
       cmd->lazy_twin_needs_tier1 = true;
-   if (dst->cs && hk_lazy_twin_site_is_cdm(dst->kind))
+   const uint32_t index =
+      util_dynarray_num_elements(&cmd->lazy_twin_sites, struct hk_lazy_twin_site);
+   if (dst->cs && hk_lazy_twin_site_is_cdm(dst->kind)) {
+      dst->next_cdm_site = dst->cs->lazy_twin_sites ? dst->cs->lazy_twin_head : 0;
+      dst->cs->lazy_twin_head = index;
       dst->cs->lazy_twin_sites++;
-   return util_dynarray_num_elements(&cmd->lazy_twin_sites,
-                                     struct hk_lazy_twin_site);
+   }
+   return index;
 }
 
 void
