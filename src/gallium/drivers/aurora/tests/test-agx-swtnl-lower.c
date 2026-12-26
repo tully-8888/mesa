@@ -85,8 +85,16 @@ capture(struct pipe_context *pipe, nir_shader *nir, unsigned nr_outputs,
    agx_xfb_cpu_draw(ctx, &info, &range);
    ctx->stage[MESA_SHADER_VERTEX].shader = NULL;
 
+   /* The no-op shim does not execute GPU staging copies, so read the
+    * CPU-written capture buffer directly. */
+   struct pipe_transfer *xfer = NULL;
+   void *mapped = pipe_buffer_map_range(pipe, buf, 0, size,
+                                        PIPE_MAP_READ | PIPE_MAP_DIRECTLY,
+                                        &xfer);
+   CHECK(mapped);
    uint32_t *out = malloc(size);
-   pipe_buffer_read(pipe, buf, 0, size, out);
+   memcpy(out, mapped, size);
+   pipe_buffer_unmap(pipe, xfer);
 
    pipe->set_stream_output_targets(pipe, 0, NULL, NULL, MESA_PRIM_POINTS);
    pipe->bind_vertex_elements_state(pipe, NULL);
