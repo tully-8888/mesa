@@ -37920,20 +37920,17 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
       !agx_compile_should_abort() &&
       key->dev.encoding == AGX_ISA_ENCODING_AGX3B && widest >= 2 &&
       (!ok || out->info.nr_gprs > AGX3B_NUM_REGS / 2);
-   /* Unrolled matrix steps prefetch the operands of the next one. That pays
-    * for one occupancy tier below the top. Compare against the original loop
-    * when it costs more.
+   /* Two adjacent tiles already need 128 halves just for accumulators.
+    * The loads of later K steps overlap their products down to half
+    * occupancy. Still retry a compact loop for spills or below that.
     */
    const bool matrix_unroll = clone_src->info.stage == MESA_SHADER_COMPUTE &&
                               clone_src->info.cs.has_cooperative_matrix;
-   const unsigned matrix_floor = agx_occupancy_for_register_count(
-                                    agx_max_registers_for_occupancy(full) + 1)
-                                    .max_threads;
    const bool try_compact_agx3c =
       !agx_compile_should_abort() &&
       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && widest >= 2 &&
       (!ok || out->info.ra_spill_ops > 0 || out->info.ra_spill_bytes > 0 ||
-       (matrix_unroll && first < matrix_floor));
+       (matrix_unroll && first < full / 2));
    if (try_compact_agx3b || try_compact_agx3c) {
       nir_shader *compact_nir =
          owned_clone ? owned_clone : nir_shader_clone(NULL, clone_src);

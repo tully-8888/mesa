@@ -477,6 +477,7 @@ rewrite_loop(nir_builder *b, nir_loop *nloop, void *mem_ctx)
           BITSET_WORDS(b->impl->ssa_alloc) * sizeof(BITSET_WORD));
 
    bool byte_inputs = false;
+   unsigned half_products = 0;
    struct util_dynarray addresses;
    util_dynarray_init(&addresses, mem_ctx);
 
@@ -496,6 +497,8 @@ rewrite_loop(nir_builder *b, nir_loop *nloop, void *mem_ctx)
 
          switch (intr->intrinsic) {
          case nir_intrinsic_cmat_muladd_agx:
+            if (nir_alu_type_get_type_size(nir_intrinsic_src_type(intr)) == 16)
+               half_products++;
             byte_inputs |=
                nir_alu_type_get_type_size(nir_intrinsic_src_type(intr)) == 8;
             continue;
@@ -518,12 +521,11 @@ rewrite_loop(nir_builder *b, nir_loop *nloop, void *mem_ctx)
       }
    }
 
-   /* INT8 products and FP8 widened in software spend enough of the loop
-    * on address arithmetic to pay for this. With half-width products fed
-    * by wide loads or native conversions, a shorter loop can instead lose
-    * overlap between loads and multiplies.
+   /* Unrolled half-precision steps can share the fixed terms too. Leave
+    * short half-width loops alone: sinking their loads loses overlap.
     */
-   if (!byte_inputs || !util_dynarray_num_elements(&addresses, struct address))
+   if ((!byte_inputs && half_products < 8) ||
+       !util_dynarray_num_elements(&addresses, struct address))
       return false;
 
    /* The array is complete, so pointers into it are stable. */

@@ -726,6 +726,29 @@ TEST_F(MatrixAddresses, UnrollsExactInt8Steps)
    }
 }
 
+TEST_F(MatrixAddresses, UnrollsPairedRowsOnlyWithSharedLoads)
+{
+   for (unsigned count : {8u, 12u, 16u}) {
+      reset();
+      b.shader->info.cs.has_cooperative_matrix = true;
+      limit = nir_imm_int(&b, 4096);
+      struct loop l = begin(8);
+      auto words = int8_step_words(l);
+      for (unsigned i = 8; i < count; ++i) {
+         nir_def *ptr = nir_iadd(&b, base, nir_u2u64(&b, l.counter));
+         words.push_back(nir_load_global(&b, 1, 32,
+                                         nir_iadd_imm(&b, ptr, 4096 * i),
+                                         .align_mul = 4));
+      }
+      end(l, words);
+      store_all(l, limit);
+      unsigned widest = 0;
+      EXPECT_EQ(agx_nir_opt_const_loop_unroll(b.shader, 8, &widest), count == 12);
+      EXPECT_EQ(widest, count == 12 ? 8u : 0u);
+      nir_validate_shader(b.shader, "shared matrix step");
+   }
+}
+
 TEST_F(MatrixAddresses, KeepsOtherLaneOperationsAndGuardedLoops)
 {
    enum {

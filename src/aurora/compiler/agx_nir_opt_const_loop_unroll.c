@@ -535,12 +535,10 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
    return true;
 }
 
-/* Successive K steps of an integer matrix product can share their address
- * arithmetic when the displacements fit in the device loads, and unrolling
- * them lets agx_ilp_schedule() overlap one step's loads with the products of
- * the step before. Only take the shape for which that was measured to pay: a
- * 2x2 block of tiles, four products of eight input words. Leave smaller and
- * register-only bodies, shared memory and floating-point products alone.
+/* Successive K steps can share address arithmetic and overlap the next
+ * loads with the current products. Match the 2x2 block and its 2x4 variant
+ * sharing A. Each tile consumes two loads per lane, with FP8 widened to
+ * BF16 between the word loads and products.
  *
  * A matrix product observes the active lanes. Only copy a straight-line
  * body with a single, constant-trip exit, so every lane takes the same
@@ -554,13 +552,15 @@ matrix_factor(const struct const_counted_loop *cl, unsigned max_factor)
       return 0;
 
    unsigned products = 0, loads = 0, size = 0;
+   unsigned words = 0, halves = 0;
+   nir_alu_type input = nir_type_invalid;
    nir_foreach_instr(instr, header) {
       if (instr->type == nir_instr_type_phi ||
           instr->type == nir_instr_type_load_const)
          continue;
 
       /* Bound growth before address lowering and scalar cleanup. */
-      if (++size > 128)
+      if (++size > 224)
          return 0;
       if (instr->type == nir_instr_type_alu)
          continue;
@@ -577,16 +577,27 @@ matrix_factor(const struct const_counted_loop *cl, unsigned max_factor)
       case nir_intrinsic_cmat_muladd_agx: {
          const nir_alu_type a = nir_intrinsic_src_type(intr);
          const nir_alu_type b = nir_intrinsic_src_type2(intr);
-         if ((a != nir_type_int8 && a != nir_type_uint8) ||
-             (b != nir_type_int8 && b != nir_type_uint8) ||
-             intr->def.num_components != 8 || intr->def.bit_size != 32 ||
-             ++products > 4)
+         const bool integer = a == nir_type_int8 || a == nir_type_uint8;
+         if (integer ? (b != nir_type_int8 && b != nir_type_uint8)
+                     : (a != b || (a != nir_type_float16 && a != nir_type_uint16)))
             return 0;
+
+         /* The signedness of the byte inputs may differ. */
+         const nir_alu_type type = integer ? nir_type_int8 : a;
+         if ((products && input != type) || intr->def.num_components != 8 ||
+             intr->def.bit_size != 32 || ++products > 8)
+            return 0;
+         input = type;
          break;
       }
       case nir_intrinsic_load_global:
-         if (intr->def.num_components != 1 || intr->def.bit_size != 32 ||
-             ++loads > 8)
+         if (++loads > 12)
+            return 0;
+         if (intr->def.num_components == 1 && intr->def.bit_size == 32)
+            words++;
+         else if (intr->def.num_components == 4 && intr->def.bit_size == 16)
+            halves++;
+         else if (intr->def.num_components != 4 || intr->def.bit_size != 8)
             return 0;
          break;
       case nir_intrinsic_load_preamble:
@@ -598,10 +609,32 @@ matrix_factor(const struct const_counted_loop *cl, unsigned max_factor)
       }
    }
 
-   if (products != 4 || loads != 8)
+   bool pair = products == 8 && loads == 12;
+   if (!pair && (products != 4 || loads != 8))
       return 0;
 
-   for (unsigned f = 4; f >= 2; f /= 2) {
+   unsigned factor;
+   if (input == nir_type_int8) {
+      if (halves || (!pair && (words != 8 || size > 128)))
+         return 0;
+      factor = pair ? 8 : 4;
+   } else if (input == nir_type_uint16) {
+      /* Packed FP8 needs a full group of steps to overlap the BF16
+       * conversions. Short groups can slow guarded row loads.
+       */
+      if (pair || words != 8 || cl->trips < 256 || cl->trips % 8)
+         return 0;
+      factor = 8;
+   } else {
+      /* Unpaired half tiles lose locality on long streams. Only extend
+       * the window past 256 steps when sharing A across adjacent tiles.
+       */
+      if (halves != loads || cl->trips < 64 || (!pair && cl->trips > 256))
+         return 0;
+      factor = pair ? 4 : 2;
+   }
+
+   for (unsigned f = factor; f >= 2; f /= 2) {
       if (f <= max_factor && cl->trips % f == 0)
          return f;
    }
