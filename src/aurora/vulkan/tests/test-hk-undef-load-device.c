@@ -928,6 +928,11 @@ save_sync(struct hk_sync_stream *out, const struct hk_cmd_buffer *cmd,
 {
    memcpy(out, &cs->sync, sizeof(*out));
    memset(&out->resolved, 0, sizeof(out->resolved));
+   out->render_before = NULL;
+   out->render_before_cmd = NULL;
+   out->render_before_gen = 0;
+   out->merged_into = NULL;
+   out->render_waiter_end = 0;
    save_att_list(&out->written_atts);
    save_att_list(&out->excl_atts);
    out->prev_mem = stream_index(cmd, out->prev_mem);
