@@ -565,6 +565,8 @@ struct hk_device {
    struct hk_m5_rt m5_rt;
    simple_mtx_t m5_as_lock;
    struct util_dynarray m5_ases;
+   /* Slots below this cursor are occupied. Protected by m5_as_lock. */
+   unsigned m5_as_first_free;
    /* Stable native AS-ID -> address table. VA is reserved once; backing
     * pages are added as IDs are allocated, so recorded/pending commands
     * also see acceleration structures created after recording. */

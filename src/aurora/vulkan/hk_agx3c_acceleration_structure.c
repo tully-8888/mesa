@@ -280,12 +280,13 @@ hk_m5_backend_register_as(VkDevice device, const VkAllocationCallbacks *alloc,
    }
    bool inserted = false;
    simple_mtx_lock(&dev->m5_as_lock);
-   unsigned index = 0;
-   util_dynarray_foreach(&dev->m5_ases, struct vk_acceleration_structure *, p) {
-      if (!*p)
-         break;
+   unsigned index = dev->m5_as_first_free;
+   const unsigned count =
+      util_dynarray_num_elements(&dev->m5_ases, struct vk_acceleration_structure *);
+   while (index < count &&
+          *util_dynarray_element(&dev->m5_ases, struct vk_acceleration_structure *,
+                                 index))
       ++index;
-   }
    if (index < HK_M5_AS_TABLE_MAX_ID) {
       uint64_t *entry = hk_m5_as_table_entry(dev, index + 1);
       if (entry) {
@@ -299,8 +300,7 @@ hk_m5_backend_register_as(VkDevice device, const VkAllocationCallbacks *alloc,
             ? util_dynarray_grow(&dev->m5_pending_as_ids, uint32_t, 1) : NULL;
          if (!pending || pending_id) {
             struct vk_acceleration_structure **slot;
-            if (index == util_dynarray_num_elements(&dev->m5_ases,
-                                                    struct vk_acceleration_structure *))
+            if (index == count)
                slot = util_dynarray_grow(&dev->m5_ases,
                                          struct vk_acceleration_structure *, 1);
             else
@@ -308,6 +308,7 @@ hk_m5_backend_register_as(VkDevice device, const VkAllocationCallbacks *alloc,
                                              struct vk_acceleration_structure *, index);
             if (slot) {
                *slot = as;
+               dev->m5_as_first_free = index + 1;
                as->driver_resource_id = index + 1;
                if (pending) {
                   *pending_id = index + 1;
@@ -352,6 +353,7 @@ hk_m5_backend_DestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStr
                                   struct vk_acceleration_structure *, id - 1);
          assert(*slot == as);
          *slot = NULL;
+         dev->m5_as_first_free = MIN2(dev->m5_as_first_free, id - 1);
          as->driver_resource_id = 0;
          util_dynarray_delete_unordered(&dev->m5_pending_as_ids, uint32_t, id);
          p_atomic_set(&dev->m5_pending_as_count,
@@ -2543,6 +2545,7 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
 
    simple_mtx_init(&dev->m5_as_lock, mtx_plain);
    util_dynarray_init(&dev->m5_ases, NULL);
+   dev->m5_as_first_free = 0;
    util_dynarray_init(&dev->m5_as_table_pages, NULL);
    util_dynarray_init(&dev->m5_pending_as_ids, NULL);
    if (dev->m5_native_as) {

@@ -661,7 +661,27 @@ static void m5_capture_replay(void)
    assert(util_dynarray_num_elements(&dev.m5_ases,
                                      struct vk_acceleration_structure *) == 1);
 
-   destroy(as);
+   /* Holes must be reused in ascending order, without changing live IDs. */
+   buffer.vk.device_address = 0x2000000000;
+   info.deviceAddress = 0x2000000100;
+   VkAccelerationStructureKHR handles[5] = {as};
+   for (unsigned i = 1; i < ARRAY_SIZE(handles); ++i) {
+      assert(hk_CreateAccelerationStructureKHR(hk_device_to_handle(&dev), &info,
+                                               NULL, &handles[i]) == VK_SUCCESS);
+      assert(vk_acceleration_structure_from_handle(handles[i])->driver_resource_id ==
+             i + 1);
+   }
+   destroy(handles[3]);
+   destroy(handles[1]);
+   for (unsigned i = 1; i <= 3; i += 2) {
+      assert(hk_CreateAccelerationStructureKHR(hk_device_to_handle(&dev), &info,
+                                               NULL, &handles[i]) == VK_SUCCESS);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(handles); ++i) {
+      assert(vk_acceleration_structure_from_handle(handles[i])->driver_resource_id ==
+             i + 1);
+      destroy(handles[i]);
+   }
    vk_object_base_finish(&buffer.vk.base);
    util_dynarray_foreach(&dev.m5_as_table_pages, struct agx_bo *, bo)
       free_fake_bo(*bo);
