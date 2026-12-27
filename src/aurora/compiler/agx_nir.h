@@ -134,6 +134,7 @@ bool agx_nir_opt_reuse_guarded_trig(struct nir_shader *shader);
 bool agx_nir_opt_workgroup_origin(struct nir_shader *shader);
 bool agx_nir_opt_workgroup_z_invariant_tex(struct nir_shader *shader);
 bool agx_nir_opt_pack_byte_lut_select(struct nir_shader *shader);
+bool agx_nir_opt_const_lut_select(struct nir_shader *shader);
 bool agx_nir_opt_factor_loop_mac(struct nir_shader *shader);
 bool agx_nir_opt_hoist_loop_affine_scale(struct nir_shader *shader);
 bool agx_nir_opt_uniform_affine_bcsel(struct nir_shader *shader);

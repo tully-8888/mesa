@@ -17489,6 +17489,23 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                &peephole_select_options);
    }
 
+   if (!nir->info.internal) {
+      bool lut_compacted = false;
+      NIR_PASS(lut_compacted, nir, agx_nir_opt_const_lut_select);
+      if (lut_compacted) {
+         pre_alg_progress = true;
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+         has_loops = agx_nir_has_loop(nir);
+         single_block = !has_loops && agx_nir_is_single_block(nir);
+      }
+   }
+
    /* Small ifs whose arms load from memory, which peephole select keeps: on
     * AGX3 an if costs a compare, an exec-mask push, a skip branch and a pop,
     * and waits for every load in flight. AGX3 flattens small uniform ifs and
