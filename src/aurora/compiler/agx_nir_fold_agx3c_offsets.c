@@ -276,6 +276,7 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
            struct hash_table *ranges, bool soft_fault, bool full_u32_range,
            bool checked_offsets)
 {
+   bool floating_product = false;
    bool progress = false;
    util_dynarray_clear(list);
 
@@ -292,6 +293,10 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
       if (instr->type != nir_instr_type_intrinsic)
          continue;
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_cmat_muladd_agx &&
+          nir_alu_type_get_type_size(nir_intrinsic_src_type(intr)) > 8)
+         floating_product = true;
+
       if (intr->intrinsic != nir_intrinsic_load_global &&
           intr->intrinsic != nir_intrinsic_load_global_constant &&
           intr->intrinsic != nir_intrinsic_store_global)
@@ -375,6 +380,12 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
          int32_t d = (int32_t)(acc[j].lin.constant - acc[i].lin.constant);
          int64_t byte_d =
             acc[i].array ? (int64_t)d * (INT64_C(1) << acc[i].log_stride) : d;
+         /* FP8 expands to half products. Keep the shorter groups for
+          * floating-point matrix loads, where joining distant rows
+          * slows the unpack and multiply loop on M5.
+          */
+         if (floating_product && (byte_d < -0x3fff || byte_d > 0x3fff))
+            continue;
          if (MAX2(hi, byte_d) - MIN2(lo, byte_d) > INT16_MAX)
             continue;
          lo = MIN2(lo, byte_d);

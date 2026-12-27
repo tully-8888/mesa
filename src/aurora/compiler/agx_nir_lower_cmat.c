@@ -1917,8 +1917,9 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
    if (gemm16)
       widen_cmat_sums(nir);
    if (gemm16 && !robust_ssbo) {
-      /* Expose constant byte offsets on loads of matrix dimensions. */
-      NIR_PASS(_, nir, nir_opt_constant_folding);
+      /* Expose constant byte offsets on push loads of matrix dimensions. */
+      if (nir->num_uniforms)
+         NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, schedule_product_tiles);
    }
 
