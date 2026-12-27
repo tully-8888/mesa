@@ -7935,6 +7935,22 @@ hk_fused_compute_uniform_ranges(
    return true;
 }
 
+/* Paired matrix tiles leave half the logical subgroups inactive. On small
+ * grids keep one subgroup per workgroup so there is enough independent
+ * work to spread over the cores. Both shapes use the same thread grid.
+ */
+static inline uint16_t
+hk_launch_local_x(const struct hk_shader *s, const uint32_t global[3])
+{
+   const uint16_t x = s->b.info.launch_size[0];
+   if (x == 128 && s->b.info.workgroup_size[0] == 32 &&
+       s->b.info.uses_matrix16 && global[2] == 1 &&
+       (uint64_t)global[0] * global[1] < 256u * x)
+      return 32;
+
+   return x;
+}
+
 static struct agx_workgroup
 hk_fused_launch_local(const struct hk_shader *s)
 {
@@ -10133,7 +10149,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    bool coalesced_local = false;
    bool split_local = false;
    if (!agx_is_indirect(grid) && !in_threads && selected->b.info.launch_size[0]) {
-      local_size = agx_workgroup(selected->b.info.launch_size[0],
+      local_size = agx_workgroup(hk_launch_local_x(selected, grid.count),
                                  selected->b.info.launch_size[1],
                                  selected->b.info.launch_size[2]);
       split_local = true;
@@ -11399,7 +11415,9 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
       global_size[0] = (uint32_t)gx;
       global_size[1] = (uint32_t)gy;
       global_size[2] = (uint32_t)gz;
-      local_size[0] = fast->launch_local[0];
+      local_size[0] = fast->s->b.info.launch_size[0]
+                         ? hk_launch_local_x(fast->s, global_size)
+                         : fast->launch_local[0];
       local_size[1] = fast->launch_local[1];
       local_size[2] = fast->launch_local[2];
       if (fast->wg_coalesce_eligible) {
@@ -12009,7 +12027,7 @@ hk_lazy_twin_compute_local_size(const struct hk_device *dev,
    const uint16_t *launched = site->comp.launch_local;
 
    if (!indirect && !site->comp.in_threads && s->b.info.launch_size[0]) {
-      out[0] = s->b.info.launch_size[0];
+      out[0] = hk_launch_local_x(s, site->comp.global_size);
       out[1] = s->b.info.launch_size[1];
       out[2] = s->b.info.launch_size[2];
    } else if (!indirect && site->comp.coalesced_local && twin->tier0_origin &&
