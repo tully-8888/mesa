@@ -19056,6 +19056,29 @@ hk_fs_varying_slots(nir_shader *nir)
    return slots;
 }
 
+/* Coalesced byte products already compute two output tiles per subgroup.
+ * Four such subgroups keep neighbouring loads together without pinning a
+ * large block of live accumulators to a single core. Half products use
+ * one tile per subgroup and benefit from the full launch width.
+ */
+static unsigned
+hk_cmat_launch_size(nir_shader *nir)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_cmat_muladd_agx)
+            return nir_alu_type_get_type_size(nir_intrinsic_src_type(intr)) == 8
+                      ? 128 : 1024;
+      }
+   }
+
+   return 32;
+}
+
 static VkResult
 hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                nir_shader *nir, VkShaderCreateFlagsEXT shader_flags,
@@ -20154,7 +20177,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     */
    if (sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE &&
        nir->info.cs.coalesce_cmat_agx) {
-      launch_size[0] = 1024;
+      launch_size[0] = hk_cmat_launch_size(nir);
       launch_size[1] = launch_size[2] = 1;
    }
 

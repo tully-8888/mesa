@@ -1644,56 +1644,19 @@ product_loop_body(nir_loop *loop, nir_def **induction, unsigned *k)
    return body;
 }
 
-/* For paired row-major byte products, share the loop test across eight
- * K steps. Do this before lowering matrix derefs so the two tiles keep
- * their accumulators and the original loop handles the exact remainder.
- * Column-major B already has contiguous K loads and prefers a short loop.
+/* One 32-lane subgroup per logical workgroup. The thread position
+ * gives the raw X coordinate for either launch size. Very wide indirect
+ * grids can wrap it and always use the original workgroup size. Keep
+ * the dispatch base separate.
  */
-static void
-unroll_product_rows(nir_shader *nir, nir_loop *loop, nir_block *body, nir_def *iv)
+static nir_def *
+product_group_x(nir_builder *b, nir_def *wg, nir_def *nx)
 {
-   const unsigned factor = 8;
-   nir_block *head = nir_loop_first_block(loop);
-   nir_if *test = nir_cf_node_as_if(nir_cf_node_next(&head->cf_node));
-   nir_alu_instr *cmp = nir_src_as_alu(test->condition);
-   nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
-   struct hash_table *map = _mesa_pointer_hash_table_create(NULL);
-   nir_foreach_instr(instr, head) {
-      if (instr != nir_def_instr(iv) && instr != &cmp->instr)
-         nir_builder_instr_insert(&b, nir_instr_clone_deep(nir, instr, map));
-   }
-   nir_def *bound = cmp->src[1].src.ssa;
-   struct hash_entry *limit = _mesa_hash_table_search(map, bound);
-   if (limit)
-      bound = limit->data;
-   /* Round down. For K below one chunk (including zero), enter only the
-    * original loop. Never speculate a matrix load across the bound.
-    */
-   nir_def *end = nir_iand_imm(&b, bound, -(16 * factor));
-   nir_def *zero = nir_imm_int(&b, 0);
-   nir_if *enter = nir_push_if(&b, nir_ine(&b, end, zero));
-   nir_loop *main = nir_push_loop(&b);
-   nir_phi_instr *phi = nir_phi_instr_create(nir);
-   nir_def_init(&phi->instr, &phi->def, 1, 32);
-   nir_phi_instr_add_src(phi, nir_loop_predecessor_block(main), zero);
-   for (unsigned i = 0; i < factor; ++i) {
-      _mesa_hash_table_insert(map, iv, nir_iadd_imm(&b, &phi->def, i * 16));
-      nir_builder_instr_insert(&b, nir_instr_clone_deep(nir, &cmp->instr, map));
-      nir_foreach_instr(instr, body)
-         nir_builder_instr_insert(&b, nir_instr_clone_deep(nir, instr, map));
-   }
-   _mesa_hash_table_destroy(map, NULL);
-   nir_def *next = nir_iadd_imm(&b, &phi->def, factor * 16);
-   nir_break_if(&b, nir_ieq(&b, next, end));
-   nir_phi_instr_add_src(phi, nir_loop_last_block(main), next);
-   b.cursor = nir_before_block(nir_loop_first_block(main));
-   nir_builder_instr_insert(&b, &phi->instr);
-   nir_pop_loop(&b, main);
-   nir_pop_if(&b, enter);
-
-   nir_phi_instr *orig = nir_instr_as_phi(nir_def_instr(iv));
-   nir_block *pre = nir_loop_predecessor_block(loop);
-   nir_src_rewrite(&nir_phi_get_src_from_block(orig, pre)->src, end);
+   nir_def *global = nir_load_global_invocation_id(b, 32);
+   nir_def *x = nir_ushr_imm(b, nir_channel(b, global, 0), 5);
+   b->shader->info.cs.coalesce_cmat_agx = true;
+   return nir_bcsel(b, nir_ugt_imm(b, nx, UINT32_MAX / 32),
+                    nir_channel(b, wg, 0), x);
 }
 
 /* Schedule adjacent output tiles together to reuse A. One subgroup
@@ -1859,28 +1822,19 @@ schedule_product_tiles(nir_shader *nir)
       return false;
 
    if (fp16 && columns) {
-      /* One 32-lane subgroup per logical workgroup. Derive its raw X
-       * coordinate from the thread position for either launch size. Very
-       * wide indirect grids can wrap the 32-bit thread position and always
-       * use the original workgroup size. Keep the dispatch base separate.
-       */
       nir_builder b = nir_builder_create(impl);
       b.cursor = nir_before_instr(nir_def_instr(id));
       nir_def *wg = nir_load_workgroup_id(&b);
       nir_def *grid = nir_load_num_workgroups(&b);
       nir_def *nx = nir_channel(&b, grid, 0);
       nir_def *ny = nir_channel(&b, grid, 1);
-      nir_def *global = nir_load_global_invocation_id(&b, 32);
-      nir_def *x = nir_ushr_imm(&b, nir_channel(&b, global, 0), 5);
-      x = nir_bcsel(&b, nir_ugt_imm(&b, nx, UINT32_MAX / 32),
-                    nir_channel(&b, wg, 0), x);
+      nir_def *x = product_group_x(&b, wg, nx);
       nir_def *y = nir_channel(&b, wg, 1);
       nir_def *square = nir_ieq(&b, nx, ny);
       nir_def *group = nir_vec3(&b, nir_bcsel(&b, square, y, x),
                                 nir_bcsel(&b, square, x, y),
                                 nir_channel(&b, wg, 2));
       nir_def_replace(id, group);
-      nir->info.cs.coalesce_cmat_agx = true;
       return nir_progress(true, impl, nir_metadata_control_flow);
    }
 
@@ -1907,8 +1861,8 @@ schedule_product_tiles(nir_shader *nir)
     * full sweep of a square grid. Keep rectangular grids in dispatch order.
     */
    if (axis == 1) {
-      nir_def *x = nir_channel(&b, wg, 0);
       nir_def *nx = nir_channel(&b, grid, 0);
+      nir_def *x = fp16 ? nir_channel(&b, wg, 0) : product_group_x(&b, wg, nx);
       nir_def *square = nir_ieq(&b, nx, ny);
       wg = nir_vector_insert_imm(&b, wg, nir_bcsel(&b, square, y, x), 0);
       lo = nir_imul_imm(&b, nir_bcsel(&b, square, x, y), 2);
@@ -1941,8 +1895,6 @@ schedule_product_tiles(nir_shader *nir)
    }
    _mesa_hash_table_destroy(map, NULL);
    nir_def_rewrite_uses(id, left);
-   if (!k && !columns)
-      unroll_product_rows(nir, nir_cf_node_as_loop(node), body, iv);
 
    nir_cf_list work;
    nir_cf_extract(&work, nir_before_instr(begin),
