@@ -769,6 +769,34 @@ TEST(M5FoldOffsets, ByteSiblings)
    ralloc_free(b.shader);
 }
 
+TEST(M5FoldOffsets, SignedByteSpan)
+{
+   nir_builder b = compute_shader("signed-byte-span");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+   nir_def *sum = nir_imm_int(&b, 0);
+   /* The first three span INT16_MAX. The fourth fits relative to the
+    * first access, but would overflow after rebasing to the minimum.
+    */
+   for (int delta : {0, 16384, -16383, -16384}) {
+      nir_def *addr = buffer_address(&b, nir_iadd_imm(&b, x, delta));
+      nir_def *v = nir_load_global(&b, 1, 8, addr, .align_mul = 1);
+      sum = nir_iadd(&b, sum, nir_u2u32(&b, v));
+   }
+   nir_store_global(&b, sum, buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+   NIR_PASS(_, b.shader, nir_opt_cse);
+   ASSERT_TRUE(agx_nir_fold_m5_offsets(b.shader, false));
+   nir_validate_shader(b.shader, "signed byte span");
+   const unsigned expected[] = {16383, 32767, 0};
+   for (unsigned i = 0; i < ARRAY_SIZE(expected); ++i) {
+      auto *load = first_intrinsic(b.shader, nir_intrinsic_load_agx, i);
+      ASSERT_NE(load, nullptr);
+      EXPECT_EQ(nir_intrinsic_base(load) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT,
+                expected[i]);
+   }
+   EXPECT_NE(first_intrinsic(b.shader, nir_intrinsic_load_global, 0), nullptr);
+   ralloc_free(b.shader);
+}
+
 /* Speculative byte siblings are refused without soft faults, and folded with
  * sign-extended shared indices under soft faults so an executed lane cannot
  * wrap past 2^32 even if an earlier sibling was hoisted from a guard. */

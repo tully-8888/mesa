@@ -360,6 +360,7 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
        * or byte-indexed offsets in one segment. */
       unsigned members[64], m = 0;
       uint32_t cmin = acc[i].lin.constant;
+      int64_t lo = 0, hi = 0;
       for (unsigned j = i; j < n && m < ARRAY_SIZE(members); ++j) {
          if (done[j] || acc[j].base != acc[i].base ||
              acc[j].is_binding_base != acc[i].is_binding_base ||
@@ -368,12 +369,16 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
                            : seg[j] != seg[i]) ||
              !lin_same_terms(&acc[i].lin, &acc[j].lin))
             continue;
-         /* Keep the spread small enough for the byte offset. */
+         /* Displacements are relative to the minimum, not the first
+          * access. Bound the full span in bytes before rebasing.
+          */
          int32_t d = (int32_t)(acc[j].lin.constant - acc[i].lin.constant);
          int64_t byte_d =
             acc[i].array ? (int64_t)d * (INT64_C(1) << acc[i].log_stride) : d;
-         if (byte_d < -0x3fff || byte_d > 0x3fff)
+         if (MAX2(hi, byte_d) - MIN2(lo, byte_d) > INT16_MAX)
             continue;
+         lo = MIN2(lo, byte_d);
+         hi = MAX2(hi, byte_d);
          members[m++] = j;
          if ((int32_t)(acc[j].lin.constant - cmin) < 0)
             cmin = acc[j].lin.constant;
