@@ -1488,12 +1488,39 @@ widen_cmat_sums(nir_shader *nir)
    _mesa_hash_table_destroy(sums, NULL);
 }
 
+/* A fixed-offset push constant is uniform across the dispatch. */
+static bool
+tile_parameter(nir_def *def)
+{
+   nir_intrinsic_instr *intr = nir_def_as_intrinsic_or_null(def);
+   return intr && intr->intrinsic == nir_intrinsic_load_push_constant &&
+          nir_src_is_const(intr->src[0]) && def->bit_size == 32 &&
+          def->num_components == 1;
+}
+
+static bool
+same_tile_parameter(nir_def *x, nir_def *y)
+{
+   if (!tile_parameter(x) || !tile_parameter(y))
+      return false;
+
+   nir_intrinsic_instr *a = nir_def_as_intrinsic(x);
+   nir_intrinsic_instr *b = nir_def_as_intrinsic(y);
+   return nir_intrinsic_base(a) == nir_intrinsic_base(b) &&
+          nir_src_as_uint(a->src[0]) == nir_src_as_uint(b->src[0]);
+}
+
 /* Coefficient of a workgroup coordinate in an element index, modulo
- * 2^32. Reject nonlinear addressing and bound the walk on shared SSA.
+ * 2^32. Keep the constant and pitch-scaled terms separate so that a
+ * runtime row stride cannot cancel a column offset during matching.
  */
+struct tile_step {
+   uint32_t elements, rows;
+};
+
 static bool
 tile_stride(nir_scalar s, nir_def *id, nir_def *iv, unsigned axis,
-            unsigned depth, uint32_t *stride)
+            unsigned depth, nir_def *pitch, struct tile_step *stride)
 {
    if (s.def->bit_size != 32 || !depth)
       return false;
@@ -1501,7 +1528,7 @@ tile_stride(nir_scalar s, nir_def *id, nir_def *iv, unsigned axis,
    if (s.def == id || s.def == iv || nir_scalar_is_const(s) ||
        (nir_scalar_is_intrinsic(s) &&
         nir_scalar_intrinsic_op(s) == nir_intrinsic_load_base_workgroup_id)) {
-      *stride = s.def == id && s.comp == axis;
+      *stride = (struct tile_step){.elements = s.def == id && s.comp == axis};
       return true;
    }
 
@@ -1514,18 +1541,24 @@ tile_stride(nir_scalar s, nir_def *id, nir_def *iv, unsigned axis,
 
    nir_scalar x = nir_scalar_chase_alu_src(s, 0);
    nir_scalar y = nir_scalar_chase_alu_src(s, 1);
-   uint32_t a, b;
-   if (!tile_stride(x, id, iv, axis, depth - 1, &a))
+   struct tile_step a, b;
+   if (!tile_stride(x, id, iv, axis, depth - 1, pitch, &a))
       return false;
    if (op == nir_op_iadd) {
-      if (!tile_stride(y, id, iv, axis, depth - 1, &b))
+      if (!tile_stride(y, id, iv, axis, depth - 1, pitch, &b))
          return false;
-      *stride = a + b;
+      stride->elements = a.elements + b.elements;
+      stride->rows = a.rows + b.rows;
+   } else if (op == nir_op_imul && !a.rows && same_tile_parameter(y.def, pitch)) {
+      *stride = (struct tile_step){.rows = a.elements};
    } else {
       if (!nir_scalar_is_const(y))
          return false;
-      b = nir_scalar_as_uint(y);
-      *stride = op == nir_op_ishl ? a << (b & 31) : a * b;
+      uint32_t scale = nir_scalar_as_uint(y);
+      if (op == nir_op_ishl)
+         scale = 1u << (scale & 31);
+      stride->elements = a.elements * scale;
+      stride->rows = a.rows * scale;
    }
    return true;
 }
@@ -1570,8 +1603,11 @@ product_loop_body(nir_loop *loop, nir_def **induction, unsigned *k)
    nir_instr *first = nir_block_first_instr(head);
    if (!first || first->type != nir_instr_type_phi)
       return NULL;
+   nir_src limit = cmp->src[1].src;
+   const bool runtime = tile_parameter(limit.ssa);
    nir_foreach_instr(instr, head) {
       if (instr != first && instr != &cmp->instr &&
+          !(runtime && instr == nir_def_instr(limit.ssa)) &&
           instr->type != nir_instr_type_load_const)
          return NULL;
    }
@@ -1583,8 +1619,8 @@ product_loop_body(nir_loop *loop, nir_def **induction, unsigned *k)
    nir_src step = nir_phi_get_src_from_block(iv, latch)->src;
    if (iv->def.num_components != 1 || iv->def.bit_size != 32 ||
        !nir_src_is_zero(nir_phi_get_src_from_block(iv, start)->src) ||
-       cmp->src[0].src.ssa != &iv->def || !nir_src_is_const(cmp->src[1].src) ||
-       nir_src_comp_as_uint(cmp->src[1].src, cmp->src[1].swizzle[0]) <= 2048 ||
+       cmp->src[0].src.ssa != &iv->def || (!runtime && !nir_src_is_const(limit)) ||
+       (!runtime && nir_src_comp_as_uint(limit, cmp->src[1].swizzle[0]) <= 2048) ||
        !nir_src_is_alu(step))
       return NULL;
 
@@ -1602,13 +1638,66 @@ product_loop_body(nir_loop *loop, nir_def **induction, unsigned *k)
       }
    }
 
-   *k = nir_src_comp_as_uint(cmp->src[1].src, cmp->src[1].swizzle[0]);
+   /* Constant bounds here are nonzero. Reserve zero for runtime K. */
+   *k = runtime ? 0 : nir_src_comp_as_uint(limit, cmp->src[1].swizzle[0]);
    *induction = &iv->def;
    return body;
 }
 
-/* Schedule adjacent output tiles together to reuse A. For row-major B a
- * single subgroup computes two tiles and their common A loads fold together.
+/* For paired row-major byte products, share the loop test across eight
+ * K steps. Do this before lowering matrix derefs so the two tiles keep
+ * their accumulators and the original loop handles the exact remainder.
+ * Column-major B already has contiguous K loads and prefers a short loop.
+ */
+static void
+unroll_product_rows(nir_shader *nir, nir_loop *loop, nir_block *body, nir_def *iv)
+{
+   const unsigned factor = 8;
+   nir_block *head = nir_loop_first_block(loop);
+   nir_if *test = nir_cf_node_as_if(nir_cf_node_next(&head->cf_node));
+   nir_alu_instr *cmp = nir_src_as_alu(test->condition);
+   nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
+   struct hash_table *map = _mesa_pointer_hash_table_create(NULL);
+   nir_foreach_instr(instr, head) {
+      if (instr != nir_def_instr(iv) && instr != &cmp->instr)
+         nir_builder_instr_insert(&b, nir_instr_clone_deep(nir, instr, map));
+   }
+   nir_def *bound = cmp->src[1].src.ssa;
+   struct hash_entry *limit = _mesa_hash_table_search(map, bound);
+   if (limit)
+      bound = limit->data;
+   /* Round down. For K below one chunk (including zero), enter only the
+    * original loop. Never speculate a matrix load across the bound.
+    */
+   nir_def *end = nir_iand_imm(&b, bound, -(16 * factor));
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_if *enter = nir_push_if(&b, nir_ine(&b, end, zero));
+   nir_loop *main = nir_push_loop(&b);
+   nir_phi_instr *phi = nir_phi_instr_create(nir);
+   nir_def_init(&phi->instr, &phi->def, 1, 32);
+   nir_phi_instr_add_src(phi, nir_loop_predecessor_block(main), zero);
+   for (unsigned i = 0; i < factor; ++i) {
+      _mesa_hash_table_insert(map, iv, nir_iadd_imm(&b, &phi->def, i * 16));
+      nir_builder_instr_insert(&b, nir_instr_clone_deep(nir, &cmp->instr, map));
+      nir_foreach_instr(instr, body)
+         nir_builder_instr_insert(&b, nir_instr_clone_deep(nir, instr, map));
+   }
+   _mesa_hash_table_destroy(map, NULL);
+   nir_def *next = nir_iadd_imm(&b, &phi->def, factor * 16);
+   nir_break_if(&b, nir_ieq(&b, next, end));
+   nir_phi_instr_add_src(phi, nir_loop_last_block(main), next);
+   b.cursor = nir_before_block(nir_loop_first_block(main));
+   nir_builder_instr_insert(&b, &phi->instr);
+   nir_pop_loop(&b, main);
+   nir_pop_if(&b, enter);
+
+   nir_phi_instr *orig = nir_instr_as_phi(nir_def_instr(iv));
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   nir_src_rewrite(&nir_phi_get_src_from_block(orig, pre)->src, end);
+}
+
+/* Schedule adjacent output tiles together to reuse A. One subgroup
+ * computes two tiles and their common A loads fold together.
  * With half-precision column-major B, keep one tile per subgroup and allow
  * the driver to launch consecutive subgroups in one hardware workgroup.
  */
@@ -1673,6 +1762,10 @@ schedule_product_tiles(nir_shader *nir)
                return false;
             id = &intr->def;
             break;
+         case nir_intrinsic_load_push_constant:
+            if (k || !tile_parameter(&intr->def))
+               return false;
+            break;
          case nir_intrinsic_load_base_workgroup_id:
          case nir_intrinsic_cmat_copy:
          case nir_intrinsic_cmat_construct:
@@ -1687,8 +1780,8 @@ schedule_product_tiles(nir_shader *nir)
             const bool column = nir_intrinsic_matrix_layout(intr) ==
                                 GLSL_MATRIX_LAYOUT_COLUMN_MAJOR;
             if (blocks[i] != body ||
-                (column && (d.use != GLSL_CMAT_USE_B ||
-                            d.element_type != GLSL_TYPE_FLOAT16)) ||
+                (column && d.use != GLSL_CMAT_USE_B) ||
+                (!k && d.element_type == GLSL_TYPE_FLOAT16) ||
                 nir_intrinsic_access(intr) != ACCESS_NON_WRITEABLE ||
                 !nir_deref_mode_is(nir_src_as_deref(intr->src[1]),
                                    nir_var_mem_ssbo) ||
@@ -1704,33 +1797,35 @@ schedule_product_tiles(nir_shader *nir)
                return false;
 
             nir_scalar index = nir_scalar_resolved(ptr->arr.index.ssa, 0);
-            uint32_t stride[2];
+            struct tile_step stride[2];
+            bool varies[2];
             for (unsigned j = 0; j < 2; ++j) {
-               if (!tile_stride(index, id, iv, j, 8, &stride[j]))
+               if (!tile_stride(index, id, iv, j, 8, intr->src[2].ssa, &stride[j]))
                   return false;
+               varies[j] = stride[j].elements || stride[j].rows;
             }
 
             /* A must be invariant along the pairing axis. B must advance by
              * two 16-element tiles and stay invariant along the other axis.
              */
-            unsigned n =
-               d.use == GLSL_CMAT_USE_B ? stride[1] != 0 : stride[1] == 0;
-            if ((axis != 2 && n != axis) ||
-                (d.use == GLSL_CMAT_USE_B
-                    ? stride[n] != (column ? 32 * k : 32) || stride[1 - n] != 0
-                    : stride[n] != 0 || !stride[1 - n]))
+            const bool is_b = d.use == GLSL_CMAT_USE_B;
+            unsigned n = is_b ? varies[1] : !varies[1];
+            if (varies[0] == varies[1] || (axis != 2 && n != axis))
+               return false;
+            if (is_b && (stride[n].elements != (column ? 32 * k : 32) ||
+                         stride[n].rows != (column && !k ? 32 : 0)))
                return false;
             /* Require a complete band of B columns. On longer streams
              * the unpaired half loop loses its unroll window.
              */
             if (d.element_type == GLSL_TYPE_FLOAT16 && d.use == GLSL_CMAT_USE_B) {
                fp16 = true;
-               columns += column;
                if (n != 1 || k % 64 || !nir_src_is_const(intr->src[2]) ||
                    (column ? k > 256 * 16 : k < 4096) ||
                    nir_src_as_uint(intr->src[2]) % (side * 2 * 32))
                   return false;
             }
+            columns += column;
             axis = n;
             loads_a += d.use == GLSL_CMAT_USE_A;
             loads_b += d.use == GLSL_CMAT_USE_B;
@@ -1760,10 +1855,10 @@ schedule_product_tiles(nir_shader *nir)
    if (!id || loads_a != 2 || loads_b != 2 || products != 4 || stores != 4)
       return false;
 
-   if (columns) {
-      if (columns != 2)
-         return false;
+   if (columns && columns != 2)
+      return false;
 
+   if (fp16 && columns) {
       /* One 32-lane subgroup per logical workgroup. Derive its raw X
        * coordinate from the thread position for either launch size. Very
        * wide indirect grids can wrap the 32-bit thread position and always
@@ -1808,27 +1903,15 @@ schedule_product_tiles(nir_shader *nir)
    nir_def *ny = nir_channel(&b, grid, axis);
    nir_def *lo = nir_imul_imm(&b, y, 2);
 
-   /* For FP16, transpose the square grid before pairing. This keeps
-    * adjacent subgroups on the same A rows for the entire sweep. A
-    * rectangular grid retains its order. Byte products transpose complete
-    * square regions of the paired grid instead.
+   /* Transpose before pairing so consecutive subgroups share A for the
+    * full sweep of a square grid. Keep rectangular grids in dispatch order.
     */
-   if (fp16) {
+   if (axis == 1) {
       nir_def *x = nir_channel(&b, wg, 0);
       nir_def *nx = nir_channel(&b, grid, 0);
       nir_def *square = nir_ieq(&b, nx, ny);
       wg = nir_vector_insert_imm(&b, wg, nir_bcsel(&b, square, y, x), 0);
       lo = nir_imul_imm(&b, nir_bcsel(&b, square, x, y), 2);
-   } else if (axis == 1) {
-      nir_def *x = nir_channel(&b, wg, 0);
-      nir_def *nx = nir_channel(&b, grid, 0);
-      nir_def *complete =
-         nir_iand(&b, nir_ult(&b, nir_ior_imm(&b, x, side - 1), nx),
-                  nir_ult(&b, nir_ior_imm(&b, lo, side * 2 - 1), ny));
-      nir_def *swap = nir_iand_imm(&b, nir_ixor(&b, x, y), side - 1);
-      swap = nir_bcsel(&b, complete, swap, nir_imm_int(&b, 0));
-      wg = nir_vector_insert_imm(&b, wg, nir_ixor(&b, x, swap), 0);
-      lo = nir_imul_imm(&b, nir_ixor(&b, y, swap), 2);
    }
 
    nir_def *hi = nir_iadd_imm(&b, lo, 1);
@@ -1858,6 +1941,8 @@ schedule_product_tiles(nir_shader *nir)
    }
    _mesa_hash_table_destroy(map, NULL);
    nir_def_rewrite_uses(id, left);
+   if (!k && !columns)
+      unroll_product_rows(nir, nir_cf_node_as_loop(node), body, iv);
 
    nir_cf_list work;
    nir_cf_extract(&work, nir_before_instr(begin),
@@ -1879,8 +1964,11 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
       return false;
    if (gemm16)
       widen_cmat_sums(nir);
-   if (gemm16 && !robust_ssbo)
+   if (gemm16 && !robust_ssbo) {
+      /* Expose constant byte offsets on loads of matrix dimensions. */
+      NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, schedule_product_tiles);
+   }
 
    tiled16 = !gemm16;
    /* Every candidate if possible, else those of one element size: matrices of

@@ -642,9 +642,11 @@ is_free(const nir_instr *instr)
  */
 static unsigned
 count_loop_instrs(nir_shader *shader, enum agx_isa_encoding encoding,
-                  unsigned budget, bool cap_rt_compute, unsigned *demand)
+                  unsigned budget, bool cap_rt_compute, unsigned *demand,
+                  unsigned *byte_products)
 {
    unsigned count = 0;
+   *byte_products = 0;
 
    agx_nir_opt_licm_for_encoding(shader, encoding, budget, cap_rt_compute);
    nir_opt_cse(shader);
@@ -659,8 +661,13 @@ count_loop_instrs(nir_shader *shader, enum agx_isa_encoding encoding,
 
          _mesa_set_add(counted, loop);
          nir_foreach_block_in_cf_node(inner, &loop->cf_node) {
-            nir_foreach_instr(instr, inner)
+            nir_foreach_instr(instr, inner) {
                count += !is_free(instr);
+               if (is_matrix_multiply(instr) &&
+                   nir_alu_type_get_type_size(nir_intrinsic_src_type(
+                      nir_instr_as_intrinsic(instr))) == 8)
+                  (*byte_products)++;
+            }
          }
       }
       _mesa_set_destroy(counted, NULL);
@@ -695,24 +702,32 @@ agx_nir_opt_matrix_addresses(nir_shader *shader, enum agx_isa_encoding encoding,
 
    /* What is fixed takes a register across the loop for each address, where
     * the pieces may have had none. Try it, and keep it if that makes the loop
-    * shorter and the shader can still run in as many threads.
+    * shorter without excessive register pressure.
     */
    nir_shader *after = nir_shader_clone(NULL, shader);
    bool progress = false;
 
    if (rewrite_addresses(after)) {
       nir_shader *before = nir_shader_clone(after, shader);
-      unsigned demand_before, demand_after;
+      unsigned demand_before, demand_after, byte_products;
       const unsigned count_before = count_loop_instrs(
-         before, encoding, budget, cap_rt_compute, &demand_before);
+         before, encoding, budget, cap_rt_compute, &demand_before, &byte_products);
       const unsigned count_after = count_loop_instrs(
-         after, encoding, budget, cap_rt_compute, &demand_after);
+         after, encoding, budget, cap_rt_compute, &demand_after, &byte_products);
 
       unsigned limit = demand_before;
       if (demand_before <= budget) {
          const struct agx_occupancy occ =
             agx_occupancy_for_register_count(demand_before);
          limit = MIN2(budget, occ.max_registers);
+
+         /* A single paired byte step can afford four extra 32-bit addresses
+          * on M5. The next tier still allows 512 threads and hoisting avoids
+          * rebuilding the pitch-scaled column addresses on every iteration.
+          */
+         if (encoding == AGX_ISA_ENCODING_AGX3C && byte_products == 8 &&
+             occ.max_threads == 576)
+            limit = MIN2(budget, occ.max_registers + 8);
       }
 
       progress = count_after < count_before && demand_after <= limit;
